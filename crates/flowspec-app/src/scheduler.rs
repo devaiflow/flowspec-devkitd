@@ -1,7 +1,7 @@
 use crate::ports::{
-    Devkitd, HookPhase as PortHookPhase, HookRunRecord, HookStatus, JobHandle, LivenessSink,
-    Mutation, RunEventRecord, RunEventType, RunId, RunRecord, SchedulerConfig, StartRequest,
-    StateStore, StepRecord,
+    AttachmentRef, Devkitd, FileUrls, FilesSettings, HookPhase as PortHookPhase, HookRunRecord,
+    HookStatus, JobHandle, LivenessSink, Mutation, RunEventRecord, RunEventType, RunId, RunRecord,
+    SchedulerConfig, StartRequest, StateStore, StepRecord,
 };
 use crate::recovery::{RecoveryAction, RecoveryReason, recovery_plan};
 use crate::wire::JobFailure;
@@ -38,7 +38,27 @@ pub struct Scheduler {
     hook_inflight: HookInflightMap,
     deadlines: Arc<Mutex<HashMap<RunId, JoinHandle<()>>>>,
     shutdown: CancellationToken,
+    /// Present only when the `files:` config block is set.
+    files: Option<FilesRuntime>,
 }
+
+/// What the scheduler needs to move user files: which devkitd tools to call
+/// and where to get a short-lived URL for each file.
+#[derive(Clone)]
+struct FilesRuntime {
+    settings: FilesSettings,
+    urls: Arc<dyn FileUrls>,
+}
+
+/// Wall-clock budget for one `receive_tool` call (devkitd enforces it; the
+/// script itself caps the download at 300 s).
+const RECEIVE_TIMEOUT_SECS: u64 = 330;
+
+/// Wall-clock budget for one `send_tool` upload (the script caps curl at 300 s).
+const PUSH_TIMEOUT_SECS: u64 = 330;
+
+/// Wall-clock budget for one `list_tool` call. It only reads a directory.
+const LIST_TIMEOUT_SECS: u64 = 60;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SchedulerError {
@@ -64,7 +84,16 @@ impl Scheduler {
             hook_inflight: Arc::new(Mutex::new(HashMap::new())),
             deadlines: Arc::new(Mutex::new(HashMap::new())),
             shutdown: CancellationToken::new(),
+            files: None,
         }
+    }
+
+    /// Enable file attachments: `settings` names the devkitd tools, `urls`
+    /// mints the URL each download/upload uses. Without this a run that
+    /// carries attachments fails at its `before_run` gate.
+    pub fn with_files(mut self, settings: FilesSettings, urls: Arc<dyn FileUrls>) -> Self {
+        self.files = Some(FilesRuntime { settings, urls });
+        self
     }
 
     /// Submit an event for a run. All state transitions for the run serialize
@@ -208,8 +237,31 @@ impl Scheduler {
             return Ok(vec![]);
         }
         let state = record.run_state();
-        let commands = decide(&record.definition, &state, event.clone(), SystemTime::now())
+        let mut commands = decide(&record.definition, &state, event.clone(), SystemTime::now())
             .map_err(|e| SchedulerError::Engine(e.to_string()))?;
+        // Launch attachments are delivered as the tail of the `before_run`
+        // batch. The engine only emits that batch when the flow declares
+        // hooks, so a run with attachments but no hooks gets an empty one.
+        if matches!(event, Event::RunStarted)
+            && record.attachments.iter().any(|a| a.step_id.is_none())
+            && !commands.iter().any(|c| {
+                matches!(
+                    c,
+                    Command::RunHooks {
+                        phase: HookPhase::BeforeRun,
+                        ..
+                    }
+                )
+            })
+        {
+            commands.insert(
+                0,
+                Command::RunHooks {
+                    phase: HookPhase::BeforeRun,
+                    hooks: Vec::new(),
+                },
+            );
+        }
         // The record we just loaded is authoritative for this turn of the loop;
         // `drive_commands` consumes it directly rather than reloading.
         self.drive_commands(run_id, event, record, commands).await
@@ -292,6 +344,7 @@ impl Scheduler {
                         job_id: None,
                         with_resolved: None,
                         failure_detail: None,
+                        artifacts: Vec::new(),
                     }));
                     mutations.push(event_mutation(
                         RunEventType::StepWaitingOnSubflow,
@@ -372,21 +425,38 @@ impl Scheduler {
                             mutations.push(event_mutation(
                                 RunEventType::StepWaitingApproval,
                                 Some(step_id.clone()),
-                                step_completed_output(event, &step_id).unwrap_or(Value::Null),
+                                serde_json::json!({
+                                    "attempt": attempt,
+                                    "output": step_completed_output(event, &step_id).unwrap_or(Value::Null),
+                                    "artifacts": step_artifacts_json(record, &step_id, attempt),
+                                }),
                             ));
                         }
                         StepStatus::Completed => {
                             mutations.push(event_mutation(
                                 RunEventType::StepCompleted,
                                 Some(step_id.clone()),
-                                step_completed_output(event, &step_id).unwrap_or(Value::Null),
+                                serde_json::json!({
+                                    "attempt": attempt,
+                                    "output": step_completed_output(event, &step_id).unwrap_or(Value::Null),
+                                    "artifacts": step_artifacts_json(record, &step_id, attempt),
+                                }),
                             ));
                         }
                         StepStatus::Failed | StepStatus::FailedRejected => {
+                            let mut payload = step_failed_payload(event, &step_id)
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            if let Value::Object(map) = &mut payload {
+                                map.insert("attempt".into(), Value::from(attempt));
+                                map.insert(
+                                    "artifacts".into(),
+                                    step_artifacts_json(record, &step_id, attempt),
+                                );
+                            }
                             mutations.push(event_mutation(
                                 RunEventType::StepFailed,
                                 Some(step_id.clone()),
-                                step_failed_payload(event, &step_id).unwrap_or(Value::Null),
+                                payload,
                             ));
                         }
                         // Skipped/Cancelled: no dedicated event type in the
@@ -455,6 +525,14 @@ impl Scheduler {
                     "flow".to_string(),
                     Value::String(record.definition.name.clone()),
                 );
+                // FlowSpec run id + attempt: lets scripts scope per-run data
+                // (e.g. received files). devkitd drops args a plugin doesn't
+                // map, so this is safe for every tool.
+                map.insert("flow_run".to_string(), Value::String(record.run_id.clone()));
+                map.insert(
+                    "attempt".to_string(),
+                    Value::String(activation.attempt.to_string()),
+                );
             }
 
             step_records.push(StepRecord {
@@ -475,6 +553,7 @@ impl Scheduler {
                 job_id: None,
                 with_resolved: Some(with_resolved),
                 failure_detail: None,
+                artifacts: Vec::new(),
             });
             tasks.push((
                 activation,
@@ -618,6 +697,17 @@ impl Scheduler {
                     });
                     match scheduler.devkitd.wait(&handle, deadline, liveness).await {
                         Ok(out) => {
+                            // List what the agent left behind *before* the
+                            // completion event, so the event (and the state
+                            // snapshot it triggers) already carries it.
+                            scheduler
+                                .record_step_artifacts(
+                                    &run_id,
+                                    &step_id,
+                                    attempt,
+                                    out.output.as_str(),
+                                )
+                                .await;
                             scheduler.remove_inflight(&run_id, &step_id, attempt);
                             scheduler
                                 .submit(
@@ -630,6 +720,10 @@ impl Scheduler {
                                 .await;
                         }
                         Err(e) => {
+                            // A failed run still wrote logs worth listing.
+                            scheduler
+                                .record_step_artifacts(&run_id, &step_id, attempt, error_stdout(&e))
+                                .await;
                             scheduler.remove_inflight(&run_id, &step_id, attempt);
                             // Write the structured detail while `e` is still
                             // live -- `Event::StepFailed` only carries the
@@ -756,6 +850,9 @@ impl Scheduler {
             match scheduler.devkitd.wait(&handle, deadline, liveness).await {
                 Ok(out) => {
                     scheduler
+                        .record_step_artifacts(&run_id, &step_id, attempt, out.output.as_str())
+                        .await;
+                    scheduler
                         .submit(
                             run_id,
                             Event::StepCompleted {
@@ -766,6 +863,9 @@ impl Scheduler {
                         .await;
                 }
                 Err(e) => {
+                    scheduler
+                        .record_step_artifacts(&run_id, &step_id, attempt, error_stdout(&e))
+                        .await;
                     scheduler
                         .submit(
                             run_id,
@@ -829,6 +929,12 @@ impl Scheduler {
                     // Run already recorded the failure in `hook_runs`; keep
                     // going so the gate / portal can still drive the continuation.
                 }
+            }
+            // Launch attachments are the last items of the before_run batch:
+            // after the flow's own hooks (create-feature builds the worktree
+            // the inbox lives in), before the first step.
+            if failure.is_none() && matches!(phase, HookPhase::BeforeRun) {
+                failure = scheduler.deliver_launch_attachments(&run_id).await;
             }
             scheduler
                 .hook_batch_finished(run_id, phase, failure, continuation, event)
@@ -953,6 +1059,336 @@ impl Scheduler {
             .apply(&run_id, vec![Mutation::RecordHookRun(hook_record)])
             .await;
         result.map(|out| out.output)
+    }
+
+    /// After a `cli` step ends, list the files its agent run left on the
+    /// devkitd host and store them on the step attempt. `stdout` is the
+    /// executor's stdout (agent-flow/agent-run print the run directory as
+    /// their last line). Best effort by design: any problem is a warning and
+    /// the step result is never affected.
+    async fn record_step_artifacts(
+        &self,
+        run_id: &RunId,
+        step_id: &str,
+        attempt: u32,
+        stdout: Option<&str>,
+    ) {
+        let Some(files) = &self.files else {
+            return;
+        };
+        let Some(run_name) = stdout.and_then(run_dir_name) else {
+            tracing::debug!(run_id = %run_id, step_id, "no run directory in step stdout; nothing to list");
+            return;
+        };
+        let record = match self.store.load_run(run_id).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(run_id = %run_id, step_id, "artifact listing: could not load run: {e}");
+                return;
+            }
+        };
+        let mut args = match &record.inputs {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        args.insert("run".into(), Value::String(run_name.clone()));
+
+        let handle = match self
+            .devkitd
+            .start(StartRequest {
+                tool: files.settings.list_tool.clone(),
+                args: Value::Object(args),
+                timeout_seconds: Some(LIST_TIMEOUT_SECS),
+            })
+            .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!(run_id = %run_id, step_id, "artifact listing failed to start: {e}");
+                return;
+            }
+        };
+        let noop_liveness: LivenessSink = Arc::new(|| {});
+        let deadline = SystemTime::now()
+            + Duration::from_secs(LIST_TIMEOUT_SECS + self.config.deadline_margin_secs);
+        let listing = match self
+            .devkitd
+            .wait(&handle, Some(deadline), noop_liveness)
+            .await
+        {
+            Ok(out) => out.output,
+            Err(e) => {
+                tracing::warn!(run_id = %run_id, step_id, "artifact listing failed: {e}");
+                return;
+            }
+        };
+        let artifacts = parse_scope_listing(&listing, &run_name);
+        if let Err(e) = self
+            .store
+            .apply(
+                run_id,
+                vec![Mutation::SetStepArtifacts {
+                    step_id: step_id.to_string(),
+                    attempt,
+                    artifacts,
+                }],
+            )
+            .await
+        {
+            tracing::warn!(run_id = %run_id, step_id, "could not store step artifacts: {e}");
+        }
+    }
+
+    /// Upload one file the agent produced to a platform-provided URL through
+    /// `send_tool`. The caller has already checked that `path` is one the
+    /// runtime itself listed (`files::fetch_file`); the script enforces its
+    /// own whitelist too. The error string is what the user will see.
+    pub async fn push_file(
+        &self,
+        record: &RunRecord,
+        file_id: &str,
+        path: &str,
+    ) -> Result<crate::wire::PushedFile, String> {
+        let Some(files) = &self.files else {
+            return Err("this runtime has no files support (set the `files:` config block)".into());
+        };
+        let url = files
+            .urls
+            .url_for(record, file_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut args = match &record.inputs {
+            Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        args.insert("path".into(), Value::String(path.to_string()));
+        args.insert("url".into(), Value::String(url));
+        args.insert("gzip".into(), Value::String("auto".into()));
+
+        let tool = files.settings.send_tool.clone();
+        let handle = self
+            .devkitd
+            .start(StartRequest {
+                tool: tool.clone(),
+                args: Value::Object(args),
+                timeout_seconds: Some(PUSH_TIMEOUT_SECS),
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let noop_liveness: LivenessSink = Arc::new(|| {});
+        let deadline = SystemTime::now()
+            + Duration::from_secs(PUSH_TIMEOUT_SECS + self.config.deadline_margin_secs);
+        let out = self
+            .devkitd
+            .wait(&handle, Some(deadline), noop_liveness)
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::wire::PushedFile::from_scope_push(&out.output)
+            .ok_or_else(|| format!("unexpected {tool} output: {}", out.output))
+    }
+
+    /// Deliver every launch attachment (`step_id: None`) of the run, in
+    /// order, stopping at the first failure. Returns `(tool, reason)` in the
+    /// shape `hook_batch_finished` expects, or `None` when all arrived (or
+    /// there was nothing to deliver).
+    async fn deliver_launch_attachments(&self, run_id: &RunId) -> Option<(String, String)> {
+        let record = match self.store.load_run(run_id).await {
+            Ok(r) => r,
+            Err(e) => return Some(("attachments".into(), format!("could not load run: {e}"))),
+        };
+        let pending: Vec<AttachmentRef> = record
+            .attachments
+            .iter()
+            .filter(|a| a.step_id.is_none())
+            .cloned()
+            .collect();
+        if pending.is_empty() {
+            return None;
+        }
+        let Some(files) = &self.files else {
+            return Some((
+                "attachments".into(),
+                "run has attachments but this runtime has no files support (set the `files:` config block)".into(),
+            ));
+        };
+        for att in &pending {
+            if let Err(reason) = self
+                .deliver_attachment(&record, files, att, PortHookPhase::BeforeRun)
+                .await
+            {
+                return Some((files.settings.receive_tool.clone(), reason));
+            }
+        }
+        None
+    }
+
+    /// Deliver files attached while answering a human gate. Called by the
+    /// approvals use case *before* the decision is applied, so on failure the
+    /// step simply stays `waiting_approval` and the human can answer again.
+    /// The attachments are recorded on the run only once all have arrived.
+    pub async fn deliver_gate_attachments(
+        &self,
+        run_id: &RunId,
+        step_id: &str,
+        attachments: &[AttachmentRef],
+    ) -> Result<(), String> {
+        if attachments.is_empty() {
+            return Ok(());
+        }
+        let Some(files) = &self.files else {
+            return Err("this runtime has no files support (set the `files:` config block)".into());
+        };
+        let record = self
+            .store
+            .load_run(run_id)
+            .await
+            .map_err(|e| format!("could not load run: {e}"))?;
+        let staged: Vec<AttachmentRef> = attachments
+            .iter()
+            .map(|a| AttachmentRef {
+                step_id: Some(step_id.to_string()),
+                ..a.clone()
+            })
+            .collect();
+        for att in &staged {
+            self.deliver_attachment(&record, files, att, PortHookPhase::BeforeStep)
+                .await?;
+        }
+        self.store
+            .apply(run_id, vec![Mutation::AddAttachments(staged)])
+            .await
+            .map_err(|e| format!("could not record attachments: {e}"))?;
+        Ok(())
+    }
+
+    /// Fetch one attachment into the inbox through `receive_tool`. Always
+    /// leaves a `hook_runs` row (success or failure) so the outcome is visible
+    /// in `get_run_status`. The error string names the file.
+    async fn deliver_attachment(
+        &self,
+        record: &RunRecord,
+        files: &FilesRuntime,
+        att: &AttachmentRef,
+        phase: PortHookPhase,
+    ) -> Result<(), String> {
+        let started_at = SystemTime::now();
+        let tool = files.settings.receive_tool.clone();
+        let mut args = receive_args(&record.inputs, &record.run_id, att);
+        // The signed URL is a credential for its lifetime: never persist it.
+        let mut redacted = args.clone();
+        redacted.insert("url".into(), Value::String("<redacted>".into()));
+        let args_resolved = Value::Object(redacted);
+
+        let hook_row = |status: HookStatus,
+                        job_id: Option<String>,
+                        error: Option<&crate::ports::DevkitdError>,
+                        reason: Option<String>| {
+            Mutation::RecordHookRun(HookRunRecord {
+                hook: tool.clone(),
+                phase,
+                step_id: att.step_id.clone(),
+                status,
+                started_at,
+                completed_at: Some(SystemTime::now()),
+                args_resolved: Some(args_resolved.clone()),
+                output_ref: None,
+                failure_reason: reason,
+                failure_detail: error.map(JobFailure::from),
+                job_id,
+            })
+        };
+
+        let url = match files.urls.url_for(record, &att.id).await {
+            Ok(u) => u,
+            Err(e) => {
+                let reason = format!("attachment '{}': {e}", att.name);
+                tracing::warn!(run_id = %record.run_id, "{reason}");
+                let _ = self
+                    .store
+                    .apply(
+                        &record.run_id,
+                        vec![hook_row(
+                            HookStatus::Failed,
+                            None,
+                            None,
+                            Some(reason.clone()),
+                        )],
+                    )
+                    .await;
+                return Err(reason);
+            }
+        };
+        args.insert("url".into(), Value::String(url));
+
+        let handle = match self
+            .devkitd
+            .start(StartRequest {
+                tool: tool.clone(),
+                args: Value::Object(args),
+                timeout_seconds: Some(RECEIVE_TIMEOUT_SECS),
+            })
+            .await
+        {
+            Ok(h) => h,
+            Err(e) => {
+                let reason = format!("attachment '{}': {e}", att.name);
+                tracing::warn!(run_id = %record.run_id, "{reason}");
+                let _ = self
+                    .store
+                    .apply(
+                        &record.run_id,
+                        vec![hook_row(
+                            HookStatus::Failed,
+                            None,
+                            Some(&e),
+                            Some(reason.clone()),
+                        )],
+                    )
+                    .await;
+                return Err(reason);
+            }
+        };
+        let noop_liveness: LivenessSink = Arc::new(|| {});
+        let deadline = SystemTime::now()
+            + Duration::from_secs(RECEIVE_TIMEOUT_SECS + self.config.deadline_margin_secs);
+        match self
+            .devkitd
+            .wait(&handle, Some(deadline), noop_liveness)
+            .await
+        {
+            Ok(_) => {
+                let _ = self
+                    .store
+                    .apply(
+                        &record.run_id,
+                        vec![hook_row(
+                            HookStatus::Completed,
+                            Some(handle.0.clone()),
+                            None,
+                            None,
+                        )],
+                    )
+                    .await;
+                Ok(())
+            }
+            Err(e) => {
+                let reason = format!("attachment '{}': {e}", att.name);
+                tracing::warn!(run_id = %record.run_id, "{reason}");
+                let _ = self
+                    .store
+                    .apply(
+                        &record.run_id,
+                        vec![hook_row(
+                            HookStatus::Failed,
+                            Some(handle.0.clone()),
+                            Some(&e),
+                            Some(reason.clone()),
+                        )],
+                    )
+                    .await;
+                Err(reason)
+            }
+        }
     }
 
     async fn hook_batch_finished(
@@ -1154,6 +1590,80 @@ fn event_mutation(event_type: RunEventType, step_id: Option<String>, payload: Va
 /// The step's output, for `step_completed`/`step_waiting_approval` event
 /// payloads -- `None` unless `event` is the `StepCompleted` that triggered
 /// this status transition for `step_id`.
+/// The stdout of a failed tool call, when there is one (only `ToolError`
+/// carries it). Used to recover the run directory of a failed agent run.
+fn error_stdout(e: &crate::ports::DevkitdError) -> Option<&str> {
+    match e {
+        crate::ports::DevkitdError::ToolError { stdout, .. } => Some(stdout.as_str()),
+        _ => None,
+    }
+}
+
+/// The run directory's name (`<ts>-<label>`) from an executor's stdout:
+/// the last non-empty line is a path, and its final component is the name.
+/// `None` when stdout is empty or the name is not a plain component.
+fn run_dir_name(stdout: &str) -> Option<String> {
+    let line = stdout
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())?;
+    let name = line.trim_end_matches('/').rsplit('/').next()?;
+    let valid = !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        && name.chars().next().is_some_and(|c| c.is_ascii_digit());
+    valid.then(|| name.to_string())
+}
+
+/// Turn `scope-list`'s JSON into artifacts for run `run_name`: the run's
+/// top-level files are `log`s, everything under its `output/` is `output`.
+/// Paths in the listing are already relative to the feature scope. A shape
+/// that does not match yields an empty list rather than an error.
+fn parse_scope_listing(listing: &Value, run_name: &str) -> Vec<crate::wire::StepArtifact> {
+    let Some(run) = listing
+        .get("runs")
+        .and_then(|r| r.as_array())
+        .and_then(|runs| {
+            runs.iter()
+                .find(|r| r.get("id").and_then(|i| i.as_str()) == Some(run_name))
+        })
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (key, role) in [("files", "log"), ("output", "output")] {
+        let Some(entries) = run.get(key).and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for entry in entries {
+            let Some(path) = entry.get("path").and_then(|p| p.as_str()) else {
+                continue;
+            };
+            out.push(crate::wire::StepArtifact {
+                uri: format!("devkitd:{path}"),
+                kind: "file".into(),
+                role: role.into(),
+                size: entry.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                mtime: entry.get("mtime").and_then(|v| v.as_i64()).unwrap_or(0),
+            });
+        }
+    }
+    out
+}
+
+/// The artifacts recorded for one step attempt, as event-payload JSON.
+fn step_artifacts_json(record: &RunRecord, step_id: &str, attempt: u32) -> Value {
+    let artifacts = record
+        .steps
+        .iter()
+        .find(|s| s.run.step_id == step_id && s.run.attempt == attempt)
+        .map(|s| s.artifacts.clone())
+        .unwrap_or_default();
+    serde_json::to_value(artifacts).unwrap_or(Value::Array(Vec::new()))
+}
+
 fn step_completed_output(event: &Event, step_id: &str) -> Option<Value> {
     match event {
         Event::StepCompleted {
@@ -1203,6 +1713,40 @@ struct HooksContinuation {
     phase: HookPhase,
     hooks: Vec<HookCall>,
     tail: Vec<Command>,
+}
+
+/// Arguments for `receive_tool`: the run inputs (so scope params like
+/// project/feature/adhoc reach the script by name) overlaid with the
+/// runtime's own keys, which always win. `url` is added by the caller.
+/// Unknown keys are dropped by devkitd, so extra inputs are harmless.
+fn receive_args(
+    inputs: &Value,
+    flow_run: &str,
+    att: &AttachmentRef,
+) -> serde_json::Map<String, Value> {
+    let mut args = match inputs {
+        Value::Object(map) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    let mut put = |key: &str, value: &str| {
+        args.insert(key.to_string(), Value::String(value.to_string()));
+    };
+    put("flow_run", flow_run);
+    put("attachment_id", &att.id);
+    put("name", &att.name);
+    if let Some(sha) = &att.sha256 {
+        put("sha256", sha);
+    }
+    if let Some(mime) = &att.mime {
+        put("mime", mime);
+    }
+    if let Some(desc) = &att.description {
+        put("description", desc);
+    }
+    if let Some(step) = &att.step_id {
+        put("step", step);
+    }
+    args
 }
 
 fn map_hook_phase(phase: &HookPhase) -> PortHookPhase {
@@ -1300,3 +1844,63 @@ fn build_step_request(
 // Re-export derive helpers so use cases can compute status without importing domain directly.
 pub use derive::active_steps as run_active_steps;
 pub use derive::phase as run_phase;
+
+#[cfg(test)]
+mod artifact_helper_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn run_dir_name_is_the_last_path_component_of_the_last_line() {
+        assert_eq!(
+            run_dir_name("/shared/runs/p/f/history/20261118-130500-plan-claude\n").as_deref(),
+            Some("20261118-130500-plan-claude")
+        );
+        assert_eq!(
+            run_dir_name("warming up...\n/x/history/20261118-130500-plan-claude/\n\n").as_deref(),
+            Some("20261118-130500-plan-claude")
+        );
+    }
+
+    #[test]
+    fn run_dir_name_rejects_anything_that_is_not_a_run_directory() {
+        assert_eq!(run_dir_name(""), None);
+        assert_eq!(run_dir_name("   \n"), None);
+        assert_eq!(run_dir_name("all done, thanks"), None);
+        assert_eq!(run_dir_name("/x/history/../../etc"), None);
+    }
+
+    #[test]
+    fn scope_listing_maps_files_to_logs_and_output_to_outputs() {
+        let listing = json!({
+            "runs": [
+                { "id": "other", "files": [{ "path": "history/other/meta.json", "size": 1, "mtime": 2 }], "output": [] },
+                { "id": "20261118-130500-plan-claude",
+                  "files": [{ "path": "history/20261118-130500-plan-claude/meta.json", "size": 10, "mtime": 20 }],
+                  "output": [{ "path": "history/20261118-130500-plan-claude/output/A.md", "size": 30, "mtime": 40 }] }
+            ]
+        });
+        let artifacts = parse_scope_listing(&listing, "20261118-130500-plan-claude");
+        assert_eq!(artifacts.len(), 2);
+        assert_eq!(artifacts[0].role, "log");
+        assert_eq!(
+            artifacts[0].uri,
+            "devkitd:history/20261118-130500-plan-claude/meta.json"
+        );
+        assert_eq!(
+            (
+                artifacts[1].role.as_str(),
+                artifacts[1].size,
+                artifacts[1].mtime
+            ),
+            ("output", 30, 40)
+        );
+    }
+
+    #[test]
+    fn scope_listing_of_an_unexpected_shape_is_empty_not_an_error() {
+        assert!(parse_scope_listing(&json!("nope"), "x").is_empty());
+        assert!(parse_scope_listing(&json!({ "runs": [] }), "x").is_empty());
+        assert!(parse_scope_listing(&json!({ "runs": [{ "id": "y" }] }), "x").is_empty());
+    }
+}

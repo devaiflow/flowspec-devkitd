@@ -9,7 +9,10 @@ CREATE TABLE IF NOT EXISTS runs (
     cancelled INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
-    idempotency_key TEXT NULL
+    idempotency_key TEXT NULL,
+    -- JSON array of AttachmentRef. Added after the initial schema: new
+    -- databases get it here, existing ones via ensure_column in SqliteStore::open.
+    attachments TEXT NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency_key
@@ -31,6 +34,9 @@ CREATE TABLE IF NOT EXISTS step_runs (
     -- it via CREATE TABLE; existing ones get it via the ensure_column
     -- migration run in SqliteStore::open (there is no other migration path).
     failure_detail TEXT NULL,
+    -- JSON array of StepArtifact: files the step's agent run left on the
+    -- devkitd host. Added later; existing databases get it via ensure_column.
+    artifacts TEXT NULL,
     approval_status TEXT NULL,
     approval_comment TEXT NULL,
     feedback TEXT NULL,

@@ -193,6 +193,8 @@ flowspec never sees files (worktrees live on devkitd's host), so it stores **ref
 ] }
 ```
 
+**Update (Phase 5.7):** `scope-list` is now the producer. After each `cli` step the runtime lists the agent run's files (`devkitd:<path>` references, `role` output/log) and stores them as `StepRun.artifacts`; a file's *content* moves only when the platform asks (`fetch_file`), via `scope-push` to a URL the platform supplies. User attachments travel the other way, via `inbox-fetch`. See `docs/PLAN-files.md` and `docs/notes.md` Phase 5.7.
+
 Uploading is devkitd's side (an `artifact-upload` plugin/hook targeting MinIO or cloud S3, invoked by the flow via `on_success`/`after` hooks with paths + key prefix); committing is the agent's or a hook's job. flowspec stores the `artifacts[]` opaquely in the step output (bytes, not blobs) and surfaces it in `get_run_status`. The spec's `stream_log_ref` (full agent stream-json) is just another artifact under this convention — flows that upload it retain it; flows that don't, don't. Post-MVP seam: an `ArtifactStore` port for presigned URLs, enabled by the URIs already being structured.
 
 ---

@@ -11,6 +11,7 @@
 //! execution -- a transport failure just gets retried next tick.
 
 pub mod client;
+pub mod files;
 pub mod poller;
 pub mod pump;
 

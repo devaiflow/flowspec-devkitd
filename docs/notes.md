@@ -5,7 +5,7 @@ Living log of *actual* implementation state: what shipped, where the code diverg
 Append a section per phase. This is **not** a spec duplicate — only what code + git history don't
 already say.
 
-Last updated: 2026-08-10 (Phase 5.5, platform connector, done; 5.2 host validation still pending).
+Last updated: 2026-11-24 (Phase 5.7, file attachments & agent outputs, code done; live run pending; 5.2 host validation still pending).
 
 ---
 
@@ -20,6 +20,7 @@ Last updated: 2026-08-10 (Phase 5.5, platform connector, done; 5.2 host validati
 | 4 | ✅ done | Real devkitd adapter (rmcp/MCP), tracer bullet, failure/cancel/re-attach e2e |
 | 5 | 🟡 5.1/5.4/5.4.1/5.6 done, 5.2 pending | MCP tool surface (10 tools) done and tested; upgraded to rmcp 3.1.2; `list_runs` param bug fixed; hook/step failures structured; OpenClaw host validation (`docs/openclaw-validation.md`) not yet run |
 | 5.5 | ✅ done | Platform connector: outbound HTTP client, action poller, run-event outbox + pump, by-value flow start. See below. |
+| 5.7 | 🟡 code done, live run pending | File attachments (launch + human gates) and agent outputs (step file listings, on-demand upload). Plan: `docs/PLAN-files.md`. See below. |
 | 6 | ⏳ pending | Subflow dispatch + chaos testing |
 
 Verification at end of Phase 5.5: `cargo test --workspace` = **142 passed, 8 ignored** (13 new tests
@@ -38,7 +39,7 @@ done; 5.2 (live OpenClaw validation) is documented in `docs/openclaw-validation.
 
 **Decisions (per `plans/plan5.md`):**
 
-1. **`artifacts[]` deferred.** No producer exists anywhere in the stack (domain has no field,
+1. **`artifacts[]` deferred** *(superseded by Phase 5.7: `scope-list` is the producer)*. No producer existed anywhere in the stack (domain has no field,
    devkitd emits none); shipping an always-empty field would mislead the host. Revisit alongside
    Phase 6 subflow work if a real artifact producer shows up.
 2. **Timestamps are RFC3339 strings on the wire**, not serde's default
@@ -327,7 +328,7 @@ recovery re-derives state and the next pump tick's state push corrects the UI re
 **Not done, deliberately deferred:**
 - Tokens/cost/`stream_log_ref` — needs `devkitd/scripts/agent-run.sh` to emit `meta.json` as JSON on
   stdout; flowspec's existing layer-2 double-decode would pick it up with no runtime change.
-- `artifacts[]` — still no producer anywhere in the stack.
+- ~~`artifacts[]` — still no producer anywhere in the stack.~~ Done in Phase 5.7.
 - Subflow runs (`parent_run_id`/`child_run_ids` in the snapshot) — land with Phase 6.
 
 **Verification against a real platform + devkitd not yet run** — this session covers the code and
@@ -336,6 +337,65 @@ its fakes/stub-server tests only. Before the first real live run: `wrangler d1 m
 durability (kill mid-run), per `PLAN-LIVERUN-CONNECTED.md`'s verification section.
 
 ---
+
+## Phase 5.7 — file attachments & agent outputs (`docs/PLAN-files.md`)
+
+Users attach files at launch or when answering a human gate; the runtime puts them where the
+agent reads them, lists what each agent step produced, and uploads one of those files when the
+platform asks. Shared contract: `PLAN-files.md` §1 (identical in the platform repo).
+
+**What shipped (runtime side):**
+
+- **Config**: optional `files:` block (`receive_tool`/`list_tool`/`send_tool`, defaults
+  `inbox-fetch`/`scope-list`/`scope-push`; `max_bytes`/`allowed_ext` reported to the platform as
+  capabilities via `PUT /runtime`, retried until accepted). Absent = feature off. `Devkitd::list_tools`
+  (new port method, rmcp `list_all_tools`) lets startup refuse to run when a configured tool is
+  missing from devkitd.
+- **Every step dispatch now carries `flow_run` (flowspec's own run id) and `attempt`** next to
+  `step`/`flow`. Before this, nothing sent the run id to devkitd, so `context-build` could only
+  narrow received files by step.
+- **Launch attachments** (`RunRecord.attachments`, `Mutation::AddAttachments`, `runs.attachments`
+  column via `ensure_column`) are delivered as the **tail of the `before_run` hook batch**: after the
+  flow's own hooks, before the first step. Order matters — `inbox-fetch` refuses to run without the
+  feature worktree, which `create-feature` (a before_run hook) creates. The engine only emits a
+  `before_run` batch when the flow declares hooks, so for a run with attachments but no hooks the
+  scheduler inserts an empty one. Each delivery is a `hook_runs` row (URL redacted), so failures are
+  visible in `get_run_status.run_hooks` with structured detail; any failure fails the run before any
+  step starts. No "delivered" bookkeeping: `ReissueRunStarted` re-runs the batch after a restart and
+  `inbox-fetch` is idempotent.
+- **URLs are never queued**: actions carry attachment metadata only; the runtime asks the platform
+  for a URL (`FileUrls` port, `POST /runs/:id/files/:fileId/url`) right before each download/upload.
+- **Gate attachments**: `approve_step_with_attachments`/`reject_step_with_attachments` deliver the
+  files *after* checking the step is waiting and *before* recording the decision. On failure the step
+  stays `waiting_approval`, the poller deletes the action with the reason, and the human can answer
+  again. The MCP approve/reject tools are unchanged (and so is their schema).
+- **Step artifacts** (the spec's `StepRun.artifacts`, deferred in Phase 5 for lack of a producer —
+  `scope-list` is that producer): after each `cli` step, success or failure, the run directory is
+  taken from the executor's stdout (last line; `agent-flow`/`agent-run` print it) and listed with
+  `scope-list`. Stored per attempt (`step_runs.artifacts`), exposed in `FlowRunSnapshot`
+  (`artifacts`, `stream_log_ref`), MCP `StepInfo.artifacts`, and the `step_completed`/`step_failed`/
+  `step_waiting_approval` event payloads, now `{attempt, output, artifacts}` (failed adds `reason`)
+  — event payloads keep every attempt, the snapshot only the latest. Best effort: a listing failure is
+  a warning and never changes the step result.
+- **`fetch_file`** (new action kind): only paths the runtime itself listed for that step attempt are
+  uploaded (`use_cases/files.rs`; `scope-push` enforces its own whitelist as a second barrier).
+  Success = ack with `{size, sha256, gzip, content_type}`; failure = DELETE with a `reason`. Runs in
+  its own task so a long upload never stalls polling (the platform shows "Connected" only while polls
+  arrive); an in-flight set stops the still-pending action being started again each tick.
+
+**Tests**: `tests/files.rs` (app: delivery order/failure modes, gate delivery, artifacts, fetch),
+`tests/platform_connector.rs` (fetch_file ack/delete through a stub platform), config and SQLite
+round-trip tests, and `tests/files_live.rs` (`just files`, `#[ignore]`, real devkitd + real scripts,
+needs `FLOWSPEC_FILES_SHARED_ROOT`).
+
+**Known bounds**: gate delivery runs inside the poll loop (downloads are capped at 25 MiB); the
+platform must be able to reach the URLs it mints from the host devkitd runs on; `PushedFile.sha256`
+is of the original file, not the gzip body.
+
+**Platform counterpart** (built and tested against `scripts/mock-runtime.mjs`, which follows this runtime's contract): `platform/docs/PLAN-files.md`, `platform/docs/platform-agent-api.md` (Files). The runtime-facing endpoints it relies on: `PUT /runtime`, `POST /runs/:id/files/:fileId/url`, ack/DELETE bodies for `fetch_file`, DELETE `{reason}` for failed attachment deliveries.
+
+**Not done**: attachments over MCP `start_flow`; validating every hook name against `list_tools` at
+flow load (the port now makes it possible); live run against the real platform.
 
 ## Phase 3 — decisions & divergences from `plans/plan3.md`
 

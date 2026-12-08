@@ -10,11 +10,12 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use flowspec_app::ports::{Devkitd, FlowSource, SchedulerConfig, StateStore};
+use flowspec_app::ports::{Devkitd, FilesSettings, FlowSource, SchedulerConfig, StateStore};
 use flowspec_app::scheduler::Scheduler;
 use flowspec_app::testkit::{FakeDevkitd, InMemoryFlowSource, InMemoryStateStore, Script};
 use flowspec_server::config::{PlatformConfig, Secret};
 use flowspec_server::platform::client::PlatformClient;
+use flowspec_server::platform::files::PlatformFileUrls;
 use flowspec_server::platform::{poller, pump};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -43,6 +44,10 @@ struct StubAction {
     kind: String,
     payload: Value,
     status: ActionStatus,
+    /// JSON body the runtime sent with its ack (e.g. fetch_file results).
+    ack_body: Option<Value>,
+    /// Reason the runtime gave when it deleted the action.
+    reason: Option<String>,
 }
 
 #[derive(Default)]
@@ -77,6 +82,8 @@ impl Stub {
             kind: kind.to_string(),
             payload,
             status: ActionStatus::Pending,
+            ack_body: None,
+            reason: None,
         });
     }
 
@@ -88,6 +95,26 @@ impl Stub {
             .iter()
             .find(|a| a.id == id)
             .map(|a| a.status.clone())
+    }
+
+    fn ack_body(&self, id: &str) -> Option<Value> {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.ack_body.clone())
+    }
+
+    fn delete_reason(&self, id: &str) -> Option<String> {
+        self.state
+            .lock()
+            .unwrap()
+            .actions
+            .iter()
+            .find(|a| a.id == id)
+            .and_then(|a| a.reason.clone())
     }
 
     fn state_for(&self, run_id: &str) -> Option<Value> {
@@ -154,6 +181,7 @@ async fn ack_action(
     headers: HeaderMap,
     State(stub): State<Stub>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Err(r) = check_auth(&headers) {
         return r;
@@ -175,6 +203,7 @@ async fn ack_action(
             .into_response();
     }
     action.status = ActionStatus::Acked;
+    action.ack_body = serde_json::from_slice(&body).ok();
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -182,6 +211,7 @@ async fn delete_action(
     headers: HeaderMap,
     State(stub): State<Stub>,
     Path(id): Path<String>,
+    body: axum::body::Bytes,
 ) -> Response {
     if let Err(r) = check_auth(&headers) {
         return r;
@@ -196,6 +226,9 @@ async fn delete_action(
             .into_response();
     };
     action.status = ActionStatus::Removed;
+    action.reason = serde_json::from_slice::<Value>(&body)
+        .ok()
+        .and_then(|v| v.get("reason").and_then(|r| r.as_str()).map(String::from));
     Json(json!({ "ok": true })).into_response()
 }
 
@@ -250,6 +283,21 @@ async fn push_events(
     Json(json!({ "ok": true, "inserted": inserted })).into_response()
 }
 
+async fn file_url(
+    headers: HeaderMap,
+    Path((_run_id, file_id)): Path<(String, String)>,
+) -> Response {
+    if let Err(r) = check_auth(&headers) {
+        return r;
+    }
+    Json(json!({
+        "url": format!("http://files.test/{file_id}"),
+        "method": "PUT",
+        "expires_at": "2026-01-01T00:10:00.000Z",
+    }))
+    .into_response()
+}
+
 async fn reserve_addr() -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -267,6 +315,10 @@ async fn start_stub(stub: Stub) -> (String, tokio::task::JoinHandle<()>, Cancell
         .route("/api/agent/v1/actions/{id}", delete(delete_action))
         .route("/api/agent/v1/runs/{runId}/state", post(push_state))
         .route("/api/agent/v1/runs/{runId}/events", post(push_events))
+        .route(
+            "/api/agent/v1/runs/{runId}/files/{fileId}/url",
+            post(file_url),
+        )
         .with_state(stub);
     let handle = tokio::spawn(async move {
         let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
@@ -328,24 +380,43 @@ struct AppHarness {
     devkitd: Arc<dyn Devkitd>,
     #[allow(dead_code)]
     flows: Arc<dyn FlowSource>,
+    /// The same fake as `devkitd`, kept concrete to inspect its calls.
+    fake: Arc<FakeDevkitd>,
 }
 
 impl AppHarness {
     fn new(scripts: HashMap<String, Script>) -> Self {
+        Self::build(scripts, None)
+    }
+
+    /// A scheduler with file support, asking `client`'s platform for URLs.
+    fn with_files(scripts: HashMap<String, Script>, client: Arc<PlatformClient>) -> Self {
+        Self::build(scripts, Some(client))
+    }
+
+    fn build(scripts: HashMap<String, Script>, files_client: Option<Arc<PlatformClient>>) -> Self {
         let store: Arc<dyn StateStore> = Arc::new(InMemoryStateStore::new());
-        let devkitd: Arc<dyn Devkitd> =
+        let fake =
             Arc::new(FakeDevkitd::new(scripts).with_poll_interval(Duration::from_millis(10)));
+        let devkitd: Arc<dyn Devkitd> = fake.clone();
         let flows: Arc<dyn FlowSource> = Arc::new(InMemoryFlowSource::new(vec![]));
-        let scheduler = Arc::new(Scheduler::new(
-            store.clone(),
-            devkitd.clone(),
-            scheduler_config(),
-        ));
+        let mut scheduler = Scheduler::new(store.clone(), devkitd.clone(), scheduler_config());
+        if let Some(client) = files_client {
+            scheduler = scheduler.with_files(
+                FilesSettings {
+                    receive_tool: "inbox-fetch".into(),
+                    list_tool: "scope-list".into(),
+                    send_tool: "scope-push".into(),
+                },
+                Arc::new(PlatformFileUrls::new(client)),
+            );
+        }
         Self {
             store,
-            scheduler,
+            scheduler: Arc::new(scheduler),
             devkitd,
             flows,
+            fake,
         }
     }
 }
@@ -674,5 +745,246 @@ async fn pump_pushes_events_then_state_and_drains_the_outbox() {
 
     pump_shutdown.cancel();
     let _ = pump_task.await;
+    shutdown.cancel();
+}
+
+// ---------------------------------------------------------------------------
+// fetch_file: the platform asks for one file a step produced
+// ---------------------------------------------------------------------------
+
+const PLAN_DIR: &str = "20261118-130500-plan-claude";
+
+fn fetch_scripts() -> HashMap<String, Script> {
+    let dir = |name: &str| Value::String(format!("/shared/runs/adhoc/demo/history/{name}\n"));
+    [
+        ("plan".to_string(), Script::Succeed(dir(PLAN_DIR))),
+        (
+            "implement".to_string(),
+            Script::Succeed(dir("20261118-130700-implement-claude")),
+        ),
+        (
+            "scope-list".to_string(),
+            Script::Succeed(json!({
+                "runs": [{
+                    "id": PLAN_DIR,
+                    "files": [],
+                    "output": [{
+                        "path": format!("history/{PLAN_DIR}/output/PLAN.md"),
+                        "size": 5300,
+                        "mtime": 1763484290
+                    }]
+                }]
+            })),
+        ),
+        (
+            "scope-push".to_string(),
+            Script::Succeed(json!({
+                "path": format!("history/{PLAN_DIR}/output/PLAN.md"),
+                "size": 5300,
+                "sha256": "cd".repeat(32),
+                "gzip": true,
+                "content_type": "text/markdown"
+            })),
+        ),
+    ]
+    .into()
+}
+
+/// Runs the linear fixture to completion as the platform run `platform_run`
+/// and returns once its plan step has listed its files.
+async fn finished_run_with_listed_files(harness: &AppHarness, platform_run: &str) {
+    let flows: Arc<dyn FlowSource> =
+        Arc::new(InMemoryFlowSource::new(vec![load_fixture("linear.yaml")]));
+    let resp = flowspec_app::use_cases::start_flow::start_flow(
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        flows,
+        &scheduler_config(),
+        flowspec_app::use_cases::start_flow::StartFlowRequest {
+            flow_name: "linear".into(),
+            version_req: None,
+            inputs: json!({ "message": "go", "adhoc": "demo" }),
+            trigger: Value::Null,
+            idempotency_key: Some(format!("platform:{platform_run}")),
+        },
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let record = harness.store.load_run(&resp.run_id).await.unwrap();
+            if !matches!(record.phase, flowspec_domain::run::types::RunPhase::Running) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("run did not finish");
+}
+
+async fn wait_for_status(stub: &Stub, id: &str, wanted: ActionStatus) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if stub.action_status(id) == Some(wanted.clone()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("action {id} never reached {wanted:?}"));
+}
+
+#[tokio::test]
+async fn fetch_file_uploads_a_listed_file_and_acks_with_what_was_stored() {
+    let stub = Stub::new();
+    let (url, _handle, shutdown) = start_stub(stub.clone()).await;
+    let client = platform_client(&url);
+    let harness = AppHarness::with_files(fetch_scripts(), client.clone());
+    finished_run_with_listed_files(&harness, "run_ff").await;
+
+    stub.push_action(
+        "act_ff",
+        "run_ff",
+        "fetch_file",
+        json!({
+            "file_id": "fil_out",
+            "step_id": "plan",
+            "attempt": 1,
+            "path": format!("history/{PLAN_DIR}/output/PLAN.md"),
+        }),
+    );
+    let poller_shutdown = CancellationToken::new();
+    let poller_task = tokio::spawn(poller::run(
+        client.clone(),
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        poller::PollerConfig {
+            poll_interval: Duration::from_millis(20),
+        },
+        poller_shutdown.clone(),
+    ));
+
+    wait_for_status(&stub, "act_ff", ActionStatus::Acked).await;
+    assert_eq!(
+        stub.ack_body("act_ff"),
+        Some(json!({
+            "size": 5300,
+            "sha256": "cd".repeat(32),
+            "gzip": true,
+            "content_type": "text/markdown",
+        }))
+    );
+
+    // The upload went to the URL the platform handed out for that file id.
+    let push = harness
+        .fake
+        .invocations()
+        .await
+        .into_iter()
+        .find(|(tool, _, _)| tool == "scope-push")
+        .expect("scope-push was called");
+    assert_eq!(push.1["url"], "http://files.test/fil_out");
+    assert_eq!(push.1["path"], format!("history/{PLAN_DIR}/output/PLAN.md"));
+
+    poller_shutdown.cancel();
+    let _ = poller_task.await;
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn fetch_file_for_an_unlisted_path_is_deleted_without_calling_devkitd() {
+    let stub = Stub::new();
+    let (url, _handle, shutdown) = start_stub(stub.clone()).await;
+    let client = platform_client(&url);
+    let harness = AppHarness::with_files(fetch_scripts(), client.clone());
+    finished_run_with_listed_files(&harness, "run_ff2").await;
+
+    stub.push_action(
+        "act_bad",
+        "run_ff2",
+        "fetch_file",
+        json!({
+            "file_id": "fil_out",
+            "step_id": "plan",
+            "attempt": 1,
+            "path": "history/../../../etc/passwd",
+        }),
+    );
+    let poller_shutdown = CancellationToken::new();
+    let poller_task = tokio::spawn(poller::run(
+        client.clone(),
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        poller::PollerConfig {
+            poll_interval: Duration::from_millis(20),
+        },
+        poller_shutdown.clone(),
+    ));
+
+    wait_for_status(&stub, "act_bad", ActionStatus::Removed).await;
+    let reason = stub.delete_reason("act_bad").expect("a reason is sent");
+    assert!(reason.contains("unknown path"), "reason was: {reason}");
+    assert!(
+        harness
+            .fake
+            .invocations()
+            .await
+            .iter()
+            .all(|(tool, _, _)| tool != "scope-push"),
+        "devkitd must not be asked to upload an unlisted path"
+    );
+
+    poller_shutdown.cancel();
+    let _ = poller_task.await;
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_failed_upload_is_deleted_with_the_reason() {
+    let stub = Stub::new();
+    let (url, _handle, shutdown) = start_stub(stub.clone()).await;
+    let client = platform_client(&url);
+    let mut scripts = fetch_scripts();
+    scripts.insert(
+        "scope-push".into(),
+        Script::Fail(flowspec_app::ports::DevkitdError::ToolError {
+            stdout: String::new(),
+            stderr: "upload failed (expired url)".into(),
+            exit_code: 1,
+        }),
+    );
+    let harness = AppHarness::with_files(scripts, client.clone());
+    finished_run_with_listed_files(&harness, "run_ff3").await;
+
+    stub.push_action(
+        "act_fail",
+        "run_ff3",
+        "fetch_file",
+        json!({
+            "file_id": "fil_out",
+            "step_id": "plan",
+            "attempt": 1,
+            "path": format!("history/{PLAN_DIR}/output/PLAN.md"),
+        }),
+    );
+    let poller_shutdown = CancellationToken::new();
+    let poller_task = tokio::spawn(poller::run(
+        client.clone(),
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        poller::PollerConfig {
+            poll_interval: Duration::from_millis(20),
+        },
+        poller_shutdown.clone(),
+    ));
+
+    wait_for_status(&stub, "act_fail", ActionStatus::Removed).await;
+    let reason = stub.delete_reason("act_fail").unwrap();
+    assert!(reason.contains("expired url"), "reason was: {reason}");
+
+    poller_shutdown.cancel();
+    let _ = poller_task.await;
     shutdown.cancel();
 }

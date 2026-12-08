@@ -176,8 +176,39 @@ expression: summary
           - bytes
           - truncated
         type: object
+      StepArtifact:
+        description: "One file a `cli` step left on the devkitd host, by reference (never\ncontent): `uri` is `devkitd:<path relative to the feature scope>`, an\nopaque handle the platform echoes back to ask for the bytes. Mirrors the\nspec's `StepRun.artifacts` entry, plus `role`/`size`/`mtime` extras."
+        properties:
+          kind:
+            description: "Always `file` today (the spec also allows `commit`)."
+            type: string
+          mtime:
+            description: Unix seconds.
+            format: int64
+            type: integer
+          role:
+            description: "`output` (what the agent wrote) or `log` (prompt, response, stream,\nmeta, container log, build)."
+            type: string
+          size:
+            format: uint64
+            minimum: 0
+            type: integer
+          uri:
+            type: string
+        required:
+          - uri
+          - kind
+          - role
+          - size
+          - mtime
+        type: object
       StepInfo:
         properties:
+          artifacts:
+            description: "Files this step's agent run left on the devkitd host (by reference):\n`output` = what it wrote, `log` = prompt/response/stream/meta. Empty\nwhen file listing is not configured."
+            items:
+              $ref: "#/$defs/StepArtifact"
+            type: array
           attempt:
             format: uint32
             minimum: 0
@@ -232,6 +263,7 @@ expression: summary
           - status
           - attempt
           - hooks
+          - artifacts
         type: object
       Timestamp:
         description: "RFC3339 timestamp, e.g. \"2026-08-08T12:00:00Z\"."

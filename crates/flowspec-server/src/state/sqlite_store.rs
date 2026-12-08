@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use flowspec_app::ids;
 use flowspec_app::ports::{
-    HookRunRecord, Mutation, NewRun, RunEventType, RunFilter, RunId, RunRecord, RunSummary,
-    RunTree, StateStore, StepRecord, StoreError, StoredRunEvent,
+    AttachmentRef, HookRunRecord, Mutation, NewRun, RunEventType, RunFilter, RunId, RunRecord,
+    RunSummary, RunTree, StateStore, StepRecord, StoreError, StoredRunEvent,
 };
 use flowspec_domain::flow::types::FlowDefinition;
 use flowspec_domain::run::types::RunPhase;
@@ -91,6 +91,8 @@ fn apply_schema(conn: &mut Connection) -> Result<(), StoreError> {
     // where `apply_schema` above already created the column.
     ensure_column(conn, "step_runs", "failure_detail", "TEXT NULL")?;
     ensure_column(conn, "hook_runs", "failure_detail", "TEXT NULL")?;
+    ensure_column(conn, "runs", "attachments", "TEXT NULL")?;
+    ensure_column(conn, "step_runs", "artifacts", "TEXT NULL")?;
     Ok(())
 }
 
@@ -404,7 +406,7 @@ fn list_hook_runs_sync(
 fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, StoreError> {
     let run_row = conn
         .query_row(
-            "SELECT flow_name, flow_version, definition, inputs, trigger, phase, cancelled, created_at, updated_at, idempotency_key
+            "SELECT flow_name, flow_version, definition, inputs, trigger, phase, cancelled, created_at, updated_at, idempotency_key, attachments
              FROM runs WHERE id = ?",
             [run_id],
             |row| {
@@ -419,6 +421,7 @@ fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, Store
                     row.get::<_, i64>(7)?,
                     row.get::<_, i64>(8)?,
                     row.get::<_, Option<String>>(9)?,
+                    row.get::<_, Option<String>>(10)?,
                 ))
             },
         )
@@ -437,16 +440,21 @@ fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, Store
         created_at,
         updated_at,
         idempotency_key,
+        attachments_json,
     ) = run_row;
 
     let definition: FlowDefinition = from_json(&definition_json)?;
     let inputs: Value = from_json(&inputs_json)?;
     let trigger: Value = from_json(&trigger_json)?;
+    let attachments: Vec<AttachmentRef> = match attachments_json {
+        Some(json) => from_json(&json)?,
+        None => Vec::new(),
+    };
 
     let mut stmt = conn
         .prepare(
             "SELECT step_id, status, attempt, job_id, with_resolved, input_resolved, output, failure_reason,
-                    approval_status, approval_comment, feedback, child_run_id, started_at, completed_at, failure_detail
+                    approval_status, approval_comment, feedback, child_run_id, started_at, completed_at, failure_detail, artifacts
              FROM step_runs WHERE run_id = ? ORDER BY step_id, attempt",
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -486,6 +494,12 @@ fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, Store
                     .map(|s| from_json(&s))
                     .transpose()
                     .map_err(sqlite_from_store)?,
+                artifacts: row
+                    .get::<_, Option<String>>(15)?
+                    .map(|s| from_json(&s))
+                    .transpose()
+                    .map_err(sqlite_from_store)?
+                    .unwrap_or_default(),
             })
         })
         .map_err(|e| StoreError::Backend(e.to_string()))?
@@ -505,6 +519,7 @@ fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, Store
         updated_at: from_epoch(updated_at),
         idempotency_key,
         steps,
+        attachments,
     })
 }
 
@@ -638,6 +653,20 @@ fn apply_mutation(tx: &Transaction, run_id: &str, m: Mutation) -> Result<(), Sto
                 to_json(&detail)?,
             )?;
         }
+        Mutation::SetStepArtifacts {
+            step_id,
+            attempt,
+            artifacts,
+        } => {
+            update_step(
+                tx,
+                run_id,
+                &step_id,
+                attempt,
+                "artifacts",
+                to_json(&artifacts)?,
+            )?;
+        }
         Mutation::SetStepTimestamps {
             step_id,
             attempt,
@@ -700,6 +729,29 @@ fn apply_mutation(tx: &Transaction, run_id: &str, m: Mutation) -> Result<(), Sto
                     to_epoch(hook.started_at),
                     hook.completed_at.map(to_epoch),
                 ),
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        }
+        Mutation::AddAttachments(new) => {
+            let current: Option<String> = tx
+                .query_row(
+                    "SELECT attachments FROM runs WHERE id = ?",
+                    [run_id],
+                    |row| row.get(0),
+                )
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
+            let mut all: Vec<AttachmentRef> = match current {
+                Some(json) => from_json(&json)?,
+                None => Vec::new(),
+            };
+            for att in new {
+                if !all.iter().any(|a| a.id == att.id) {
+                    all.push(att);
+                }
+            }
+            tx.execute(
+                "UPDATE runs SET attachments = ? WHERE id = ?",
+                (to_json(&all)?, run_id),
             )
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         }

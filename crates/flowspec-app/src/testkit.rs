@@ -138,6 +138,14 @@ impl InMemoryStateStore {
                 let step = find_step(run, &step_id, attempt)?;
                 step.failure_detail = Some(detail);
             }
+            Mutation::SetStepArtifacts {
+                step_id,
+                attempt,
+                artifacts,
+            } => {
+                let step = find_step(run, &step_id, attempt)?;
+                step.artifacts = artifacts;
+            }
             Mutation::RecordHookRun(_) => {
                 // Handled in `apply` (needs `&self`, not `&mut RunRecord`) --
                 // this mutation doesn't touch `RunRecord` at all.
@@ -146,8 +154,49 @@ impl InMemoryStateStore {
                 // Handled in `apply` (needs `&self` to assign a per-run
                 // sequence) -- this mutation doesn't touch `RunRecord` either.
             }
+            Mutation::AddAttachments(atts) => {
+                for att in atts {
+                    if !run.attachments.iter().any(|a| a.id == att.id) {
+                        run.attachments.push(att);
+                    }
+                }
+            }
         }
         Ok(())
+    }
+}
+
+/// In-memory `FileUrls`: every id gets `http://files.test/<id>`, except ids
+/// registered with `failing(..)`, which error.
+#[derive(Default)]
+pub struct FakeFileUrls {
+    failing: Vec<String>,
+}
+
+impl FakeFileUrls {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn failing(mut self, file_id: &str) -> Self {
+        self.failing.push(file_id.to_string());
+        self
+    }
+}
+
+#[async_trait]
+impl crate::ports::FileUrls for FakeFileUrls {
+    async fn url_for(
+        &self,
+        _run: &RunRecord,
+        file_id: &str,
+    ) -> Result<String, crate::ports::FileUrlError> {
+        if self.failing.iter().any(|f| f == file_id) {
+            return Err(crate::ports::FileUrlError::Unavailable(format!(
+                "no url for {file_id}"
+            )));
+        }
+        Ok(format!("http://files.test/{file_id}"))
     }
 }
 
@@ -203,6 +252,7 @@ impl StateStore for InMemoryStateStore {
                 updated_at: now,
                 idempotency_key: new.idempotency_key,
                 steps: Vec::new(),
+                attachments: Vec::new(),
             },
         );
         Ok(run_id)
@@ -419,6 +469,7 @@ pub struct FakeDevkitd {
     invocations: Mutex<Vec<Invocation>>,
     counter: AtomicU64,
     poll_interval: Duration,
+    tool_names: Vec<String>,
 }
 
 impl FakeDevkitd {
@@ -429,7 +480,14 @@ impl FakeDevkitd {
             invocations: Mutex::new(Vec::new()),
             counter: AtomicU64::new(0),
             poll_interval: Duration::from_millis(10),
+            tool_names: Vec::new(),
         }
+    }
+
+    /// Tool names `list_tools` reports (devkitd's `tools/list`).
+    pub fn with_tools(mut self, names: &[&str]) -> Self {
+        self.tool_names = names.iter().map(|s| s.to_string()).collect();
+        self
     }
 
     /// Create a fake with an even faster poll interval for tests that need to
@@ -591,6 +649,10 @@ impl Devkitd for FakeDevkitd {
         } else {
             Err(DevkitdError::Interrupted)
         }
+    }
+
+    async fn list_tools(&self) -> Result<Vec<String>, DevkitdError> {
+        Ok(self.tool_names.clone())
     }
 }
 

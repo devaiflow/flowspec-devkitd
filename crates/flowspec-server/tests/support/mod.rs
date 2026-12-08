@@ -45,6 +45,7 @@ fn fake_config() -> Config {
             ..Default::default()
         },
         platform: None,
+        files: None,
     }
 }
 

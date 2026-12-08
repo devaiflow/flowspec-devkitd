@@ -1,4 +1,6 @@
-use crate::ports::{FlowSource, NewRun, RunId, SchedulerConfig, StateStore, StoreError};
+use crate::ports::{
+    AttachmentRef, FlowSource, NewRun, RunId, SchedulerConfig, StateStore, StoreError,
+};
 use crate::scheduler::Scheduler;
 use crate::wire::Timestamp;
 use flowspec_domain::run::types::Event;
@@ -48,6 +50,9 @@ pub struct StartFlowRequestBase {
     pub inputs: Value,
     pub trigger: Value,
     pub idempotency_key: Option<String>,
+    /// Files attached at launch. Delivered into the inbox after the flow's
+    /// `before_run` hooks and before the first step.
+    pub attachments: Vec<AttachmentRef>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -83,6 +88,7 @@ pub async fn start_flow(
             inputs: req.inputs,
             trigger: req.trigger,
             idempotency_key: req.idempotency_key,
+            attachments: Vec::new(),
         },
     )
     .await
@@ -142,19 +148,19 @@ pub async fn start_flow_with_definition(
         Err(e) => return Err(e.into()),
     };
 
-    store
-        .apply(
-            &run_id,
-            vec![crate::ports::Mutation::AppendEvent(
-                crate::ports::RunEventRecord {
-                    event_type: crate::ports::RunEventType::RunStarted,
-                    step_id: None,
-                    timestamp: std::time::SystemTime::now(),
-                    payload: serde_json::json!({}),
-                },
-            )],
-        )
-        .await?;
+    let mut start_mutations = Vec::new();
+    if !req.attachments.is_empty() {
+        start_mutations.push(crate::ports::Mutation::AddAttachments(req.attachments));
+    }
+    start_mutations.push(crate::ports::Mutation::AppendEvent(
+        crate::ports::RunEventRecord {
+            event_type: crate::ports::RunEventType::RunStarted,
+            step_id: None,
+            timestamp: std::time::SystemTime::now(),
+            payload: serde_json::json!({}),
+        },
+    ));
+    store.apply(&run_id, start_mutations).await?;
 
     scheduler.start_deadline_for_run(&run_id).await;
     scheduler.submit(run_id.clone(), Event::RunStarted).await;

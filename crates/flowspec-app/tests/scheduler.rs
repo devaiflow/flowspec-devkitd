@@ -1059,3 +1059,39 @@ async fn recovery_of_gating_hook_completes_run() {
         "ReissueRunStarted re-runs the before_run gating hook exactly once"
     );
 }
+
+#[tokio::test]
+async fn step_dispatch_carries_flow_run_and_attempt() {
+    let flows = load_flows(&["linear.yaml"]);
+    let harness = Harness::new(flows, HashMap::new());
+    let run_id = harness
+        .start("linear", serde_json::json!({ "message": "add feature" }))
+        .await;
+    let status = harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+    assert_eq!(status.phase, "completed");
+
+    let invocations = harness.devkitd.invocations().await;
+    let plan = invocations
+        .iter()
+        .find(|(_, args, _)| args.get("step").and_then(|v| v.as_str()) == Some("plan"))
+        .expect("plan step was dispatched");
+    let args = &plan.1;
+    assert_eq!(
+        args.get("flow_run").and_then(|v| v.as_str()),
+        Some(run_id.as_str()),
+        "flow_run must be flowspec's own run id"
+    );
+    assert_eq!(args.get("attempt").and_then(|v| v.as_str()), Some("1"));
+    assert_eq!(args.get("flow").and_then(|v| v.as_str()), Some("linear"));
+}
+
+#[tokio::test]
+async fn fake_devkitd_reports_configured_tools() {
+    use flowspec_app::ports::Devkitd;
+    let fake = FakeDevkitd::new(HashMap::new()).with_tools(&["inbox-fetch", "scope-list"]);
+    let tools = fake.list_tools().await.unwrap();
+    assert_eq!(
+        tools,
+        vec!["inbox-fetch".to_string(), "scope-list".to_string()]
+    );
+}

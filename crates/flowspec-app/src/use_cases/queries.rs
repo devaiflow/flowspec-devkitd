@@ -1,7 +1,8 @@
 use crate::ports::{
-    FlowSource, HookRunRecord, HookStatus, RunFilter, RunId, RunSummary, StateStore, StoreError,
+    FlowSource, HookPhase as PortHookPhase, HookRunRecord, HookStatus, RunFilter, RunId,
+    RunSummary, StateStore, StoreError,
 };
-use crate::wire::{JobFailure, OutputSummary, Timestamp, summarize_output};
+use crate::wire::{JobFailure, OutputSummary, StepArtifact, Timestamp, summarize_output};
 use flowspec_domain::flow::types::FlowDefinition;
 use flowspec_domain::run::types::{RunPhase, StepStatus};
 use serde::{Deserialize, Serialize};
@@ -111,6 +112,10 @@ pub struct StepInfo {
     pub failed_in: Option<String>,
     /// This step's `after:` hook executions.
     pub hooks: Vec<HookInfo>,
+    /// Files this step's agent run left on the devkitd host (by reference):
+    /// `output` = what it wrote, `log` = prompt/response/stream/meta. Empty
+    /// when file listing is not configured.
+    pub artifacts: Vec<StepArtifact>,
     pub feedback: Option<String>,
     pub last_poll_ago_secs: Option<u64>,
     pub started_at: Option<Timestamp>,
@@ -257,7 +262,13 @@ pub async fn get_run_status(
             // hook or the step itself" triage; exact attempt matching would
             // need a schema change.
             let failed_in = (s.run.status == StepStatus::Failed).then(|| {
-                if step_hooks.iter().any(|h| h.status == HookStatus::Failed) {
+                // Only `after:` hooks can fail a step. Rows for files
+                // delivered at a human gate share the step id (phase
+                // `before_step`) but never fail the step itself.
+                if step_hooks
+                    .iter()
+                    .any(|h| h.status == HookStatus::Failed && h.phase == PortHookPhase::AfterStep)
+                {
                     "after_hook".to_string()
                 } else {
                     "step".to_string()
@@ -276,6 +287,7 @@ pub async fn get_run_status(
                 failure: s.failure_detail.clone(),
                 failed_in,
                 hooks: step_hooks.into_iter().map(hook_info).collect(),
+                artifacts: s.artifacts.clone(),
                 feedback: s.run.feedback.clone(),
                 last_poll_ago_secs,
                 started_at: s.run.started_at.map(Timestamp::from),
@@ -347,6 +359,12 @@ pub struct StepRunSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
     pub attempt: u32,
+    /// Latest attempt's files, by reference (spec `StepRun.artifacts`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<StepArtifact>,
+    /// `uri` of the agent's stream log among `artifacts`, when listed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream_log_ref: Option<String>,
 }
 
 /// Mirrors the platform's `FlowRunSchema`. `run_id` here is the *platform's*
@@ -422,6 +440,12 @@ pub async fn flow_run_snapshot(
                 feedback: s.run.feedback.clone(),
                 failure_reason: s.run.failure_reason.clone(),
                 attempt: s.run.attempt,
+                artifacts: s.artifacts.clone(),
+                stream_log_ref: s
+                    .artifacts
+                    .iter()
+                    .find(|a| a.role == "log" && a.uri.ends_with("/stream.jsonl"))
+                    .map(|a| a.uri.clone()),
             }
         })
         .collect();

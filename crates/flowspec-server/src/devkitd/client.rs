@@ -85,17 +85,12 @@ impl DevkitdClient {
         }
     }
 
-    /// Ensure a connection exists, then issue `tools/call`. Any transport
-    /// error (including connect failure) invalidates the cached connection
-    /// and maps to `Unreachable`; a synchronous `isError` from devkitd is
-    /// returned as `Ok` for the caller to interpret by call-site.
-    async fn invoke(
+    /// Establish the cached MCP connection if there isn't one. A connect
+    /// failure maps to `Unreachable`.
+    async fn ensure_connected(
         &self,
-        name: &str,
-        arguments: Option<Map<String, Value>>,
-    ) -> Result<CallToolResult, DevkitdError> {
-        let mut guard = self.conn.lock().await;
-
+        guard: &mut Option<RunningService<RoleClient, ()>>,
+    ) -> Result<(), DevkitdError> {
         if guard.is_none() {
             let mut transport_config =
                 StreamableHttpClientTransportConfig::with_uri(self.config.url.clone());
@@ -108,6 +103,35 @@ impl DevkitdClient {
                 Err(_) => return Err(DevkitdError::Unreachable),
             }
         }
+        Ok(())
+    }
+
+    /// `tools/list`, names only. Any transport error invalidates the cached
+    /// connection and maps to `Unreachable`.
+    async fn list_tool_names(&self) -> Result<Vec<String>, DevkitdError> {
+        let mut guard = self.conn.lock().await;
+        self.ensure_connected(&mut guard).await?;
+        let service = guard.as_ref().expect("connection just established");
+        match service.list_all_tools().await {
+            Ok(tools) => Ok(tools.into_iter().map(|t| t.name.to_string()).collect()),
+            Err(_) => {
+                *guard = None;
+                Err(DevkitdError::Unreachable)
+            }
+        }
+    }
+
+    /// Ensure a connection exists, then issue `tools/call`. Any transport
+    /// error (including connect failure) invalidates the cached connection
+    /// and maps to `Unreachable`; a synchronous `isError` from devkitd is
+    /// returned as `Ok` for the caller to interpret by call-site.
+    async fn invoke(
+        &self,
+        name: &str,
+        arguments: Option<Map<String, Value>>,
+    ) -> Result<CallToolResult, DevkitdError> {
+        let mut guard = self.conn.lock().await;
+        self.ensure_connected(&mut guard).await?;
 
         let service = guard.as_ref().expect("connection just established");
         let mut params = CallToolRequestParams::new(name.to_string());
@@ -178,6 +202,10 @@ fn clamp_to_deadline(delay: Duration, deadline: Option<SystemTime>) -> Duration 
 
 #[async_trait]
 impl Devkitd for DevkitdClient {
+    async fn list_tools(&self) -> Result<Vec<String>, DevkitdError> {
+        self.list_tool_names().await
+    }
+
     async fn start(&self, req: StartRequest) -> Result<JobHandle, DevkitdError> {
         let mut args = match req.args {
             Value::Object(map) => map,

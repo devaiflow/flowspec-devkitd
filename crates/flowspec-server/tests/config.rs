@@ -145,3 +145,54 @@ fn devkitd_auth_token_never_appears_in_debug_output() {
         "Debug output must never leak devkitd_auth_token: {debug_output}"
     );
 }
+
+#[test]
+fn files_block_absent_disables_files() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let path = write_temp_yaml("devkitd_url: \"http://localhost:9000/mcp\"\n");
+    let config = Config::from_yaml_file(path.to_str().unwrap()).expect("config loads");
+    std::fs::remove_file(&path).ok();
+    assert!(config.files.is_none());
+}
+
+#[test]
+fn files_block_loads_with_defaults() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let path = write_temp_yaml(
+        r#"
+devkitd_url: "http://localhost:9000/mcp"
+files:
+  send_tool: custom-push
+"#,
+    );
+    let config = Config::from_yaml_file(path.to_str().unwrap()).expect("config loads");
+    std::fs::remove_file(&path).ok();
+
+    let files = config.files.expect("files: block must be parsed");
+    assert_eq!(files.receive_tool, "inbox-fetch");
+    assert_eq!(files.list_tool, "scope-list");
+    assert_eq!(files.send_tool, "custom-push");
+    assert_eq!(files.max_bytes, 26_214_400);
+    assert!(files.allowed_ext.iter().any(|e| e == "md"));
+
+    let caps = files.capabilities();
+    assert_eq!(caps["files"]["max_bytes"], 26_214_400);
+}
+
+#[test]
+fn files_env_vars_nest_with_double_underscore() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    let path = write_temp_yaml("devkitd_url: \"http://localhost:9000/mcp\"\n");
+
+    // SAFETY: this test owns the FLOWSPEC_FILES__* env vars for its duration.
+    unsafe { std::env::set_var("FLOWSPEC_FILES__RECEIVE_TOOL", "my-fetch") };
+    let config = Config::from_yaml_file(path.to_str().unwrap()).expect("config loads");
+    unsafe { std::env::remove_var("FLOWSPEC_FILES__RECEIVE_TOOL") };
+    std::fs::remove_file(&path).ok();
+
+    let files = config
+        .files
+        .expect("FLOWSPEC_FILES__* must nest into files:");
+    assert_eq!(files.receive_tool, "my-fetch");
+    assert_eq!(files.list_tool, "scope-list");
+}

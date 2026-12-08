@@ -1,4 +1,4 @@
-use crate::wire::JobFailure;
+use crate::wire::{JobFailure, StepArtifact};
 use async_trait::async_trait;
 use flowspec_domain::flow::types::FlowDefinition;
 use flowspec_domain::run::types::{ApprovalStatus, RunPhase, RunState, StepRun, StepStatus};
@@ -23,6 +23,11 @@ pub struct StepRecord {
     /// `Mutation::SetStepFailureDetail`, independently of `run.failure_reason`.
     #[serde(default)]
     pub failure_detail: Option<JobFailure>,
+    /// Files this step's agent run left on the devkitd host (listed after the
+    /// step ends, success or failure). Empty when files support is off or the
+    /// listing failed. Set via `Mutation::SetStepArtifacts`.
+    #[serde(default)]
+    pub artifacts: Vec<StepArtifact>,
 }
 
 impl StepRecord {
@@ -32,6 +37,7 @@ impl StepRecord {
             job_id: None,
             with_resolved: None,
             failure_detail: None,
+            artifacts: Vec::new(),
         }
     }
 }
@@ -52,6 +58,59 @@ pub struct RunRecord {
     pub updated_at: SystemTime,
     pub idempotency_key: Option<String>,
     pub steps: Vec<StepRecord>,
+    /// Files the user attached to this run: at launch (`step_id: None`) or
+    /// when answering a human gate (`step_id: Some(gate)`). Metadata only --
+    /// the bytes live on the platform until `files.receive_tool` pulls them
+    /// into the feature's inbox.
+    #[serde(default)]
+    pub attachments: Vec<AttachmentRef>,
+}
+
+/// One user attachment as the platform describes it (no URL: that is asked
+/// for right before each download, see `FileUrls`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentRef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    /// `None` for files attached at launch; the gate step id for files
+    /// attached when approving/rejecting.
+    #[serde(default)]
+    pub step_id: Option<String>,
+}
+
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum FileUrlError {
+    #[error("file url unavailable: {0}")]
+    Unavailable(String),
+}
+
+/// Outbound port: a short-lived URL for one platform file. Called right
+/// before each download/upload so a URL never waits in a queue (and never
+/// outlives a slow `before_run`). The platform implementation lives in
+/// `flowspec-server`; the app layer stays free of HTTP.
+#[async_trait]
+pub trait FileUrls: Send + Sync {
+    async fn url_for(&self, run: &RunRecord, file_id: &str) -> Result<String, FileUrlError>;
+}
+
+/// Used when no platform is configured: attachments cannot be fetched.
+pub struct NoFileUrls;
+
+#[async_trait]
+impl FileUrls for NoFileUrls {
+    async fn url_for(&self, _run: &RunRecord, _file_id: &str) -> Result<String, FileUrlError> {
+        Err(FileUrlError::Unavailable(
+            "no platform configured to serve files".into(),
+        ))
+    }
 }
 
 impl RunRecord {
@@ -232,6 +291,12 @@ pub enum Mutation {
         attempt: u32,
         detail: JobFailure,
     },
+    /// Replaces the step attempt's artifact listing.
+    SetStepArtifacts {
+        step_id: String,
+        attempt: u32,
+        artifacts: Vec<StepArtifact>,
+    },
     SetStepTimestamps {
         step_id: String,
         attempt: u32,
@@ -247,6 +312,9 @@ pub enum Mutation {
     SetRunCancelled,
     RecordHookRun(HookRunRecord),
     AppendEvent(RunEventRecord),
+    /// Append attachments to the run (launch or gate). Idempotent per
+    /// attachment id: re-adding an id already present is a no-op.
+    AddAttachments(Vec<AttachmentRef>),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -410,6 +478,22 @@ pub trait Devkitd: Send + Sync {
 
     /// Cancel a running job. Independent of any connection lifetime.
     async fn cancel(&self, handle: &JobHandle) -> Result<(), DevkitdError>;
+
+    /// Names of the tools devkitd currently exposes (`tools/list`). Used at
+    /// startup to check that the configured executor/files tools exist.
+    async fn list_tools(&self) -> Result<Vec<String>, DevkitdError>;
+}
+
+/// The three devkitd tools that implement file delivery, listing and upload.
+/// Present only when the `files:` config block is set.
+#[derive(Debug, Clone)]
+pub struct FilesSettings {
+    /// Delivers one attachment into the feature's inbox (`inbox-fetch`).
+    pub receive_tool: String,
+    /// Lists what an agent run produced (`scope-list`).
+    pub list_tool: String,
+    /// Uploads one produced file to a URL (`scope-push`).
+    pub send_tool: String,
 }
 
 /// Source of flow definitions. The domain validates the returned shapes.

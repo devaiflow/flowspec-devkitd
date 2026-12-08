@@ -13,6 +13,28 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::load().map_err(|e| anyhow::anyhow!("{e}"))?;
     let container = Arc::new(Container::build(config)?);
 
+    // File support needs three devkitd tools; refuse to start without them
+    // (same treatment as any other config error) rather than failing the
+    // first run that carries an attachment.
+    if let Some(files) = &container.config.files {
+        let available = container
+            .devkitd
+            .list_tools()
+            .await
+            .map_err(|e| anyhow::anyhow!("files: could not list devkitd tools: {e}"))?;
+        let missing: Vec<&str> = [&files.receive_tool, &files.list_tool, &files.send_tool]
+            .into_iter()
+            .filter(|t| !available.contains(*t))
+            .map(|t| t.as_str())
+            .collect();
+        if !missing.is_empty() {
+            anyhow::bail!(
+                "files: devkitd does not expose the configured tool(s): {}",
+                missing.join(", ")
+            );
+        }
+    }
+
     // Boot recovery: turn every persisted `Running` run into ordinary events
     // before we start accepting new requests, so re-attach happens up front.
     container.scheduler.recover().await;
@@ -30,6 +52,37 @@ async fn main() -> anyhow::Result<()> {
     if let (Some(client), Some(platform_config)) =
         (&container.platform_client, &container.config.platform)
     {
+        // Report capabilities, retrying until the platform accepts (it may be
+        // down at boot). A 404 means an older platform without the endpoint:
+        // log and stop, files simply stay off on its side.
+        if let Some(files) = &container.config.files {
+            let client = client.clone();
+            let capabilities = files.capabilities();
+            let interval = Duration::from_secs(platform_config.poll_interval_secs);
+            let cap_shutdown = shutdown.child_token();
+            connector_handles.push(tokio::spawn(async move {
+                loop {
+                    match client.put_runtime(&capabilities).await {
+                        Ok(()) => break,
+                        Err(flowspec_server::platform::client::PlatformError::Http {
+                            status: 404,
+                            ..
+                        }) => {
+                            tracing::warn!("platform has no /runtime endpoint; capabilities not reported");
+                            break;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "reporting runtime capabilities failed; retrying");
+                        }
+                    }
+                    tokio::select! {
+                        _ = cap_shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(interval) => {}
+                    }
+                }
+            }));
+        }
+
         let poller_shutdown = shutdown.child_token();
         connector_handles.push(tokio::spawn(poller::run(
             client.clone(),
