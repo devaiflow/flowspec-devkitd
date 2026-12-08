@@ -1,0 +1,45 @@
+# Shape of the `medium-change` flow (prompts shortened): its opencode steps
+# override cli/provider and set no model, so they must not inherit `opus`.
+flow:
+  name: medium-change
+  version: "1.0.0"
+  flowspec_version: "0.3"
+  inputs:
+    feature: { type: string, required: true }
+    group: { type: string, required: false }
+    message: { type: string, required: true }
+    project: { type: string, required: true }
+  defaults:
+    cli: claude
+    provider: anthropic
+    model: opus
+    feature: "{{ inputs.feature }}"
+    group: "{{ inputs.group }}"
+    project: "{{ inputs.project }}"
+  steps:
+    - id: plan
+      type: cli
+      with: { cli: claude, provider: anthropic, model: opus, role: reviewer, input: "{{ inputs.message }}", output: PLAN.md }
+      human_loop: true
+      on_approve: spec
+      on_reject: plan
+    - id: spec
+      type: cli
+      with: { cli: claude, provider: anthropic, model: sonnet, role: engineer, input: "Write SPEC.md", output: SPEC.md }
+      human_loop: true
+      on_approve: implement
+      on_reject: spec
+    - id: implement
+      type: cli
+      with: { cli: opencode, provider: opencode-go, role: engineer, input: "Implement SPEC.md", output: CHANGES.md }
+      on_success: pullrequest
+    - id: pullrequest
+      type: cli
+      with: { cli: opencode, provider: opencode-go, role: assistant, input: "Open the PR" }
+      on_success: verify
+    - id: verify
+      type: cli
+      with: { cli: claude, provider: anthropic, model: sonnet, role: engineer, input: "Verify against SPEC.md", output: VERIFY.md }
+      human_loop: true
+      on_approve: done
+      on_reject: verify

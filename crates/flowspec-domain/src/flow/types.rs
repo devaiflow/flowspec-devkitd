@@ -53,7 +53,10 @@ pub struct LifecycleHooks {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CliWith {
-    pub cli: String,
+    /// Absent means "inherit `flow.defaults.cli`"; `validate` rejects a step
+    /// for which neither is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli: Option<String>,
     pub role: Option<String>,
     pub input: String,
     pub output: Option<String>,

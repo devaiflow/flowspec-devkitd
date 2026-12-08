@@ -1768,6 +1768,9 @@ fn hook_phase_key(phase: &HookPhase) -> String {
     }
 }
 
+/// `defaults` keys that, like `model`, only apply to the defaults' own stack.
+const MODEL_SPECIFIC_KEYS: &[&str] = &["effort", "variant"];
+
 fn build_step_request(
     step: &Step,
     ctx: &flowspec_domain::template::TemplateContext,
@@ -1779,7 +1782,9 @@ fn build_step_request(
     match step.kind() {
         Some(StepWith::Cli { with }) => {
             let mut obj = serde_json::Map::new();
-            obj.insert("cli".to_string(), Value::String(with.cli.clone()));
+            if let Some(cli) = with.cli.as_ref().filter(|c| !c.is_empty()) {
+                obj.insert("cli".to_string(), Value::String(cli.clone()));
+            }
             if let Some(role) = &with.role {
                 obj.insert("role".to_string(), Value::String(role.clone()));
             }
@@ -1789,25 +1794,6 @@ fn build_step_request(
             }
             for (k, v) in &with.extra {
                 obj.insert(k.clone(), v.clone());
-            }
-            if let Some(cli) = &flow.defaults.cli {
-                obj.entry("cli")
-                    .or_insert_with(|| Value::String(cli.clone()));
-            }
-            if let Some(provider) = &flow.defaults.provider {
-                obj.entry("provider")
-                    .or_insert_with(|| Value::String(provider.clone()));
-            }
-            if let Some(model) = &flow.defaults.model {
-                obj.entry("model")
-                    .or_insert_with(|| Value::String(model.clone()));
-            }
-            // Arbitrary flow-wide executor args (e.g. agent-flow's
-            // project/feature). Same fill-don't-overwrite rule as the three
-            // above: `with.extra` was already inserted, so a step that sets the
-            // key keeps its own value.
-            for (k, v) in &flow.defaults.extra {
-                obj.entry(k.clone()).or_insert_with(|| v.clone());
             }
             // The two merges that *overwrite*, and only on the re-run a human
             // rejection produced. Both must beat `with:` -- the whole point is to
@@ -1824,9 +1810,51 @@ fn build_step_request(
                     }
                 }
             }
-            let resolved =
+            // Defaults only fill gaps, and come after the overrides above so the
+            // stack comparison sees the cli/provider that will actually run.
+            if let Some(cli) = &flow.defaults.cli {
+                obj.entry("cli")
+                    .or_insert_with(|| Value::String(cli.clone()));
+            }
+            if let Some(provider) = &flow.defaults.provider {
+                obj.entry("provider")
+                    .or_insert_with(|| Value::String(provider.clone()));
+            }
+            // A model is only meaningful for the cli/provider it was chosen for.
+            let same_stack = [
+                ("cli", &flow.defaults.cli),
+                ("provider", &flow.defaults.provider),
+            ]
+            .iter()
+            .all(|(key, default)| {
+                default
+                    .as_deref()
+                    .is_none_or(|d| obj.get(*key).and_then(Value::as_str) == Some(d))
+            });
+            if same_stack && let Some(model) = &flow.defaults.model {
+                obj.entry("model")
+                    .or_insert_with(|| Value::String(model.clone()));
+            }
+            // Arbitrary flow-wide executor args (e.g. agent-flow's
+            // project/feature).
+            for (k, v) in &flow.defaults.extra {
+                if same_stack || !MODEL_SPECIFIC_KEYS.contains(&k.as_str()) {
+                    obj.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+            }
+            let mut resolved =
                 flowspec_domain::template::resolve_value(&Value::Object(obj), ctx, &step.id)
                     .map_err(|e| SchedulerError::Engine(e.to_string()))?;
+            // "No model" means no key at all, so the CLI picks its own default.
+            // Checked after resolution so a templated model is covered too.
+            if let Some(args) = resolved.as_object_mut() {
+                let unset = args
+                    .get("model")
+                    .is_some_and(|m| m.is_null() || matches!(m.as_str(), Some("" | "default")));
+                if unset {
+                    args.remove("model");
+                }
+            }
             let timeout_seconds = step
                 .timeout
                 .as_ref()
@@ -1902,5 +1930,113 @@ mod artifact_helper_tests {
         assert!(parse_scope_listing(&json!("nope"), "x").is_empty());
         assert!(parse_scope_listing(&json!({ "runs": [] }), "x").is_empty());
         assert!(parse_scope_listing(&json!({ "runs": [{ "id": "y" }] }), "x").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod defaults_inheritance_tests {
+    use super::*;
+    use flowspec_domain::flow::types::FlowFile;
+    use flowspec_domain::template::TemplateContext;
+    use serde_json::json;
+
+    fn flow(defaults: Value, with: Value) -> FlowDefinition {
+        let mut with = with;
+        with["input"] = json!("go");
+        let file: FlowFile = serde_json::from_value(json!({ "flow": {
+            "name": "t", "version": "1.0.0", "defaults": defaults,
+            "steps": [{ "id": "s", "type": "cli", "with": with }]
+        }}))
+        .unwrap();
+        file.into_definitions().remove(0)
+    }
+
+    fn args_of(flow: &FlowDefinition, step_id: &str) -> Value {
+        let step = flow.steps.iter().find(|s| s.id == step_id).unwrap();
+        let ctx = TemplateContext {
+            inputs: json!({ "feature": "f", "group": "g", "project": "p", "message": "m" }),
+            trigger: json!({}),
+            env: json!({}),
+            steps: Default::default(),
+            run: json!({}),
+        };
+        build_step_request(step, &ctx, flow, "go", &SchedulerConfig::default(), false)
+            .unwrap()
+            .0
+    }
+
+    fn args(with: Value) -> Value {
+        let defaults = json!({
+            "cli": "claude", "provider": "anthropic", "model": "opus",
+            "effort": "high", "project": "p"
+        });
+        args_of(&flow(defaults, with), "s")
+    }
+
+    #[test]
+    fn same_cli_and_provider_inherits_the_model() {
+        let a = args(json!({ "cli": "claude", "provider": "anthropic" }));
+        assert_eq!(a["model"], "opus");
+        assert_eq!(a["effort"], "high");
+        // An unset provider is filled from defaults, so it is the same stack.
+        assert_eq!(args(json!({ "cli": "claude" }))["model"], "opus");
+    }
+
+    #[test]
+    fn step_without_cli_inherits_cli_provider_and_model() {
+        let a = args(json!({}));
+        assert_eq!(a["cli"], "claude");
+        assert_eq!(a["provider"], "anthropic");
+        assert_eq!(a["model"], "opus");
+    }
+
+    #[test]
+    fn different_cli_or_provider_gets_no_model() {
+        for with in [
+            json!({ "cli": "opencode" }),
+            json!({ "cli": "claude", "provider": "bedrock" }),
+            json!({ "provider": "bedrock" }),
+        ] {
+            let a = args(with.clone());
+            assert!(a.get("model").is_none(), "{with}: {a}");
+            assert!(a.get("effort").is_none(), "{with}: {a}");
+            assert_eq!(a["project"], "p", "non-model args are still inherited");
+        }
+    }
+
+    #[test]
+    fn explicit_step_model_always_wins() {
+        for with in [
+            json!({ "model": "sonnet" }),
+            json!({ "cli": "claude", "provider": "anthropic", "model": "sonnet" }),
+            json!({ "cli": "opencode", "model": "sonnet" }),
+            json!({ "cli": "claude", "provider": "bedrock", "model": "sonnet" }),
+        ] {
+            assert_eq!(args(with.clone())["model"], "sonnet", "{with}");
+        }
+    }
+
+    #[test]
+    fn empty_or_default_model_is_omitted() {
+        for model in ["", "default"] {
+            assert!(args(json!({ "model": model })).get("model").is_none());
+            let f = flow(json!({ "cli": "claude", "model": model }), json!({}));
+            assert!(args_of(&f, "s").get("model").is_none());
+        }
+    }
+
+    #[test]
+    fn medium_change_opencode_steps_get_no_model() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../flows-fixtures/medium-change.yaml");
+        let text = std::fs::read_to_string(path).unwrap();
+        let file: FlowFile = serde_yaml_ng::from_str(&text).unwrap();
+        let flow = file.into_definitions().remove(0);
+        for id in ["implement", "pullrequest"] {
+            assert!(args_of(&flow, id).get("model").is_none(), "{id}");
+        }
+        assert_eq!(args_of(&flow, "plan")["model"], "opus");
+        assert_eq!(args_of(&flow, "spec")["model"], "sonnet");
+        assert_eq!(args_of(&flow, "verify")["model"], "sonnet");
     }
 }

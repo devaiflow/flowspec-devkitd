@@ -200,7 +200,7 @@ A `cli` step invokes a CLI binary that the runtime knows how to spawn. This is t
 
 ```typescript
 interface CliWith {
-  cli: string;                  // Required. Runtime resolves to a binary.
+  cli?: string;                 // Required unless defaults.cli is set.
   role?: string;                // Optional. Hub-resolved role identifier.
   input: string;                // Required. Template-resolved task input.
   output?: string;              // Optional. Reference name or path for the result.
@@ -233,6 +233,8 @@ interface CliWith {
 A non-LLM CLI registered by a runtime might require entirely different fields (e.g., a `shell` CLI taking `cmd` and `cwd`). The spec does not constrain this; the runtime validates.
 
 **Resolution order for `with` fields.** Step-level → flow-level `defaults` → runtime default. A runtime MAY refuse to load a flow whose steps don't fully resolve all fields the chosen CLI requires.
+
+**Model-specific fields.** `model` (and `effort` / `variant`) is inherited from `defaults` only when the step's effective `cli` and `provider` match those in `defaults` (one that `defaults` leaves unset matches anything). Otherwise, and when the value is empty or `default`, the runtime passes no model and the CLI uses its own. A step's own `model` always wins. A step MAY omit `cli` only if `defaults.cli` is set.
 
 ```yaml
 flow:
