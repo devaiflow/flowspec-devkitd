@@ -952,7 +952,7 @@ A flow MAY declare `flowspec_version: "0.3"` at the top level. If omitted, runti
 
 ## Amendments Proposed (2026-11) — attachments
 
-Direction, not final spec text (see `docs/PLAN-files.md`):
+Direction, not final spec text:
 
 1. **Attachments on trigger and on human-gate answers** — a run request may carry `attachments: [{ id, name, mime, size, sha256, description? }]` next to its inputs, and an approve/reject answer may carry them too. The flow YAML does not change.
 2. **Delivery guarantee** — a runtime that supports attachments delivers launch attachments after the flow's `before_run` hooks and before the first step, and gate attachments after the answer is validated and before it takes effect. A delivery failure fails the run (launch) or leaves the step waiting (gate). How files become available to steps is up to the runtime.

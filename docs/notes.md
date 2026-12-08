@@ -20,7 +20,7 @@ Last updated: 2026-11-24 (Phase 5.7, file attachments & agent outputs, code done
 | 4 | ✅ done | Real devkitd adapter (rmcp/MCP), tracer bullet, failure/cancel/re-attach e2e |
 | 5 | 🟡 5.1/5.4/5.4.1/5.6 done, 5.2 pending | MCP tool surface (10 tools) done and tested; upgraded to rmcp 3.1.2; `list_runs` param bug fixed; hook/step failures structured; OpenClaw host validation (`docs/openclaw-validation.md`) not yet run |
 | 5.5 | ✅ done | Platform connector: outbound HTTP client, action poller, run-event outbox + pump, by-value flow start. See below. |
-| 5.7 | 🟡 code done, live run pending | File attachments (launch + human gates) and agent outputs (step file listings, on-demand upload). Plan: `docs/PLAN-files.md`. See below. |
+| 5.7 | 🟡 code done, live run pending | File attachments (launch + human gates) and agent outputs (step file listings, on-demand upload). See below. |
 | 6 | ⏳ pending | Subflow dispatch + chaos testing |
 
 Verification at end of Phase 5.5: `cargo test --workspace` = **142 passed, 8 ignored** (13 new tests
@@ -338,11 +338,11 @@ durability (kill mid-run), per `PLAN-LIVERUN-CONNECTED.md`'s verification sectio
 
 ---
 
-## Phase 5.7 — file attachments & agent outputs (`docs/PLAN-files.md`)
+## Phase 5.7 — file attachments & agent outputs
 
 Users attach files at launch or when answering a human gate; the runtime puts them where the
 agent reads them, lists what each agent step produced, and uploads one of those files when the
-platform asks. Shared contract: `PLAN-files.md` §1 (identical in the platform repo).
+platform asks. Shared contract: `platform/docs/platform-agent-api.md` (Files).
 
 **What shipped (runtime side):**
 
@@ -392,7 +392,7 @@ needs `FLOWSPEC_FILES_SHARED_ROOT`).
 platform must be able to reach the URLs it mints from the host devkitd runs on; `PushedFile.sha256`
 is of the original file, not the gzip body.
 
-**Platform counterpart** (built and tested against `scripts/mock-runtime.mjs`, which follows this runtime's contract): `platform/docs/PLAN-files.md`, `platform/docs/platform-agent-api.md` (Files). The runtime-facing endpoints it relies on: `PUT /runtime`, `POST /runs/:id/files/:fileId/url`, ack/DELETE bodies for `fetch_file`, DELETE `{reason}` for failed attachment deliveries.
+**Platform counterpart** (built and tested against `scripts/mock-runtime.mjs`, which follows this runtime's contract): `platform/docs/platform-agent-api.md` (Files). The runtime-facing endpoints it relies on: `PUT /runtime`, `POST /runs/:id/files/:fileId/url`, ack/DELETE bodies for `fetch_file`, DELETE `{reason}` for failed attachment deliveries.
 
 **Not done**: attachments over MCP `start_flow`; validating every hook name against `list_tools` at
 flow load (the port now makes it possible); live run against the real platform.
