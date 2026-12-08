@@ -83,6 +83,36 @@ does **not** clean them up — inspect `summary.md` / `blog.md` under
 manually (`clean-feature` via devkitd, or the project's own tooling) when
 done with it.
 
+## File attachments and agent outputs (Phase 5.7)
+
+Three more devkitd tools are used when flowspec's `files:` config block is set (all three must be
+loaded in devkitd, or flowspec refuses to start):
+
+| tool | used for | notes |
+| --- | --- | --- |
+| `inbox-fetch` | delivering one attachment | required: `flow_run`, `attachment_id`, `url`, `name`. Stores the latest version at `<scope>/inbox/current/<name>` and each run's copy at `<scope>/inbox/history/<flow_run>/<name>` (`-2`, `-3` for a repeated name with new content); needs the feature worktree unless `adhoc`; limits `INBOX_MAX_BYTES` (25 MiB) / `INBOX_ALLOWED_EXT` |
+| `scope-list` | listing what an agent run produced | flowspec passes the run inputs (scope) plus `run=<run dir name>` |
+| `scope-push` | uploading one produced file to a URL | `path` must be under `artifacts/` or `history/<run>/…`; gzips text; `PUSH_MAX_BYTES` (50 MiB) |
+
+```yaml
+# ~/.flowspec/config.yaml
+files:
+  receive_tool: inbox-fetch
+  list_tool: scope-list
+  send_tool: scope-push
+  # max_bytes / allowed_ext default to inbox-fetch's limits; keep them equal
+```
+
+Live check (real scripts, in-process stand-in for the platform's storage, no agent tokens):
+
+```bash
+export FLOWSPEC_FILES_SHARED_ROOT=/workspaces/homelab-agents-shared   # devkitd's SHARED_ROOT
+just files   # tests/files_live.rs + flows-fixtures/files-live.yaml
+```
+
+The test writes under `$FLOWSPEC_FILES_SHARED_ROOT/runs/adhoc/files-live-<pid>/` as the user running
+cargo and devkitd's scripts read/write it as theirs: make sure both can.
+
 ## `agent-flow.conf`
 
 `agent-run.sh` sources `/workspaces/agent-flow.conf` for overrides. If it

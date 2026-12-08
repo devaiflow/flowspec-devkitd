@@ -1,0 +1,35 @@
+flow:
+  name: files-live
+  version: 1.0.0
+  description: >
+    Live check for file attachments and agent outputs, no agent tokens spent.
+    Driven by tests/files_live.rs against a real devkitd: an attachment is
+    delivered into an adhoc scope's inbox, the echo-test "agent" step prints
+    a run directory (as agent-flow does) so its files get listed, and one of
+    them is uploaded on request.
+
+  inputs:
+    message:
+      type: string
+      required: true
+    adhoc:
+      type: string
+      required: true
+    run_dir:
+      type: string
+      required: true
+
+  steps:
+    - id: probe
+      type: cli
+      timeout: 60s
+      with:
+        cli: echo-test
+        input: "{{ inputs.message }}"
+        id: probe
+        # echo-test prints `echo-test: id=probe, message=<run_dir>`: the last
+        # path component is the run directory name, which is exactly what the
+        # runtime looks for in an executor's stdout.
+        message: "{{ inputs.run_dir }}"
+      on_success: done
+      on_failure: done

@@ -35,6 +35,7 @@ fn run_with_steps(run_id: &str, steps: Vec<StepRecord>) -> RunRecord {
         updated_at: SystemTime::now(),
         idempotency_key: None,
         steps,
+        attachments: Vec::new(),
     }
 }
 
@@ -77,6 +78,7 @@ fn running_step_without_job_id_fails_as_interrupted() {
         job_id: None,
         with_resolved: None,
         failure_detail: None,
+        artifacts: Vec::new(),
     };
 
     let run = run_with_steps("run_1", vec![rec]);
@@ -102,6 +104,7 @@ fn waiting_approval_is_left_alone() {
         job_id: None,
         with_resolved: None,
         failure_detail: None,
+        artifacts: Vec::new(),
     };
 
     let run = run_with_steps("run_1", vec![rec]);
@@ -127,6 +130,7 @@ fn waiting_on_subflow_rechecks_child() {
         job_id: None,
         with_resolved: None,
         failure_detail: None,
+        artifacts: Vec::new(),
     };
 
     let run = run_with_steps("run_1", vec![rec]);
@@ -152,6 +156,7 @@ fn terminal_steps_produce_no_actions() {
         job_id: None,
         with_resolved: None,
         failure_detail: None,
+        artifacts: Vec::new(),
     };
 
     let run = run_with_steps("run_1", vec![rec]);
@@ -189,12 +194,14 @@ fn only_latest_attempt_is_considered() {
                 job_id: Some("job_old".into()),
                 with_resolved: None,
                 failure_detail: None,
+                artifacts: Vec::new(),
             },
             StepRecord {
                 run: latest,
                 job_id: None,
                 with_resolved: None,
                 failure_detail: None,
+                artifacts: Vec::new(),
             },
         ],
     );

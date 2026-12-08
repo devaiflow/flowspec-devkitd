@@ -37,6 +37,16 @@ struct ActionsResponse {
     actions: Vec<Action>,
 }
 
+/// Response of `POST /runs/:runId/files/:fileId/url`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FileUrl {
+    pub url: String,
+    /// `GET` for inputs, `PUT` for output uploads.
+    pub method: String,
+    #[allow(dead_code)] // informational; the URL itself carries its expiry
+    pub expires_at: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct AckBody {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -87,6 +97,38 @@ impl PlatformClient {
         builder.bearer_auth(&self.token)
     }
 
+    /// `PUT /api/agent/v1/runtime`: tell the platform what this runtime can
+    /// do (e.g. `{ "files": { "max_bytes": .., "allowed_ext": [..] } }`).
+    pub async fn put_runtime(&self, capabilities: &Value) -> Result<(), PlatformError> {
+        let resp = self
+            .authed(
+                self.http
+                    .put(self.url("/api/agent/v1/runtime"))
+                    .json(&serde_json::json!({ "capabilities": capabilities })),
+            )
+            .send()
+            .await?;
+        check_status(resp).await?;
+        Ok(())
+    }
+
+    /// A fresh short-lived URL for one file of a run. Asked for immediately
+    /// before each download/upload, never ahead of time.
+    pub async fn file_url(
+        &self,
+        platform_run_id: &str,
+        file_id: &str,
+    ) -> Result<FileUrl, PlatformError> {
+        let resp = self
+            .authed(self.http.post(self.url(&format!(
+                "/api/agent/v1/runs/{platform_run_id}/files/{file_id}/url"
+            ))))
+            .send()
+            .await?;
+        let resp = check_status(resp).await?;
+        Ok(resp.json::<FileUrl>().await?)
+    }
+
     /// Non-destructive: unacked/undeleted actions redeliver on the next call.
     pub async fn get_actions(&self) -> Result<Vec<Action>, PlatformError> {
         let resp = self
@@ -122,17 +164,54 @@ impl PlatformClient {
         Ok(())
     }
 
+    /// Ack with an arbitrary JSON body (e.g. `fetch_file` reports the size,
+    /// hash and encoding of what it uploaded). Same 409-is-success rule as
+    /// `ack_action`.
+    pub async fn ack_action_with_body(&self, id: &str, body: &Value) -> Result<(), PlatformError> {
+        let resp = self
+            .authed(
+                self.http
+                    .post(self.url(&format!("/api/agent/v1/actions/{id}/ack")))
+                    .json(body),
+            )
+            .send()
+            .await?;
+        if resp.status().as_u16() == 409 {
+            return Ok(());
+        }
+        check_status(resp).await?;
+        Ok(())
+    }
+
     /// Reserved for actions that are genuinely un-executable (invalid
     /// `flow_doc`, ambiguous approval target). Never call this on an action
     /// already acked.
     pub async fn delete_action(&self, id: &str) -> Result<(), PlatformError> {
-        let resp = self
-            .authed(
-                self.http
-                    .delete(self.url(&format!("/api/agent/v1/actions/{id}"))),
-            )
-            .send()
-            .await?;
+        self.delete_action_inner(id, None).await
+    }
+
+    /// Like `delete_action`, but tells the platform why so the user can see
+    /// it (e.g. which attachment failed). The reason is stored on the action.
+    pub async fn delete_action_with_reason(
+        &self,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), PlatformError> {
+        self.delete_action_inner(id, Some(reason)).await
+    }
+
+    async fn delete_action_inner(
+        &self,
+        id: &str,
+        reason: Option<&str>,
+    ) -> Result<(), PlatformError> {
+        let mut request = self
+            .http
+            .delete(self.url(&format!("/api/agent/v1/actions/{id}")));
+        if let Some(reason) = reason {
+            request = request.json(&serde_json::json!({ "reason": reason }));
+        }
+        let resp = self.authed(request).send().await?;
         check_status(resp).await?;
         Ok(())
     }

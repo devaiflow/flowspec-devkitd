@@ -949,5 +949,13 @@ A flow MAY declare `flowspec_version: "0.3"` at the top level. If omitted, runti
 
 1. **Protocol bindings** — Part 2 opens with a conformance definition: HTTP+SSE is the *reference* binding; an MCP binding is equally conformant. (The HTTP binding materializes when the Platform — its natural client — exists; the current MVP runtime exposes MCP only.)
 2. **`artifacts[]` on StepRun** — new optional field `artifacts?: { uri, kind: "file" | "commit" }[]`; `output_ref` and `stream_log_ref` redefined as optional URI pointers that typically reference `artifacts[]` entries.
+
+## Amendments Proposed (2026-11) — attachments
+
+Direction, not final spec text:
+
+1. **Attachments on trigger and on human-gate answers** — a run request may carry `attachments: [{ id, name, mime, size, sha256, description? }]` next to its inputs, and an approve/reject answer may carry them too. The flow YAML does not change.
+2. **Delivery guarantee** — a runtime that supports attachments delivers launch attachments after the flow's `before_run` hooks and before the first step, and gate attachments after the answer is validated and before it takes effect. A delivery failure fails the run (launch) or leaves the step waiting (gate). How files become available to steps is up to the runtime.
+3. **Runtime-reported step files** — `StepRun.artifacts` entries may carry `role` (`output` | `log`), `size` and `mtime`; a runtime that can serve a listed file on request does so by an opaque reference, never by content in events.
 3. **Event naming** — Human Loops prose now says `step_waiting_approval` (the `EventType` name); `step_waiting_subflow` renamed to `step_waiting_on_subflow` to match the `waiting_on_subflow` step status.
 4. **Sub-flow depth** — runtimes MAY enforce a maximum sub-flow depth as defense-in-depth.

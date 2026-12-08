@@ -118,6 +118,11 @@ impl From<ApprovalError> for ToolFailure {
                 ErrorKind::AmbiguousStep,
                 "More than one step on this run is waiting for approval; step_id is required. Call pending_approvals to see which steps are waiting.",
             ),
+            // Unreachable over MCP (it sends no attachments); mapped for
+            // exhaustiveness.
+            ApprovalError::AttachmentDelivery(reason) => {
+                ToolFailure::new(ErrorKind::Internal, reason)
+            }
             ApprovalError::NotWaiting(step_id) => ToolFailure::new(
                 ErrorKind::NotApprovable,
                 format!(

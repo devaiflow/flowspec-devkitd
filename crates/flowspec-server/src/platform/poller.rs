@@ -6,10 +6,11 @@
 //! reference implementation). Never DELETE an action already acked.
 
 use super::client::{Action, PlatformClient};
-use flowspec_app::ports::StateStore;
+use flowspec_app::ports::{AttachmentRef, StateStore};
 use flowspec_app::scheduler::Scheduler;
 use flowspec_app::use_cases::approvals::{self, ApprovalError, ApproveRequest, RejectRequest};
 use flowspec_app::use_cases::cancel_run::{self, CancelRunRequest};
+use flowspec_app::use_cases::files::{self, FetchFileRequest};
 use flowspec_app::use_cases::start_flow::{
     StartFlowError, StartFlowRequestBase, start_flow_with_definition,
 };
@@ -17,7 +18,8 @@ use flowspec_domain::flow::types::{FlowDefinition, FlowFile};
 use flowspec_domain::flow::validate;
 use serde::Deserialize;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -31,6 +33,9 @@ struct TriggerRunPayload {
     flow_doc: Value,
     #[serde(default)]
     inputs: Value,
+    /// Files attached at launch (metadata only; URLs are requested on demand).
+    #[serde(default)]
+    attachments: Vec<AttachmentRef>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -38,6 +43,17 @@ struct ApproveRejectPayload {
     step_id: Option<String>,
     comment: Option<String>,
     feedback: Option<String>,
+    /// Files attached to the answer; delivered before the decision applies.
+    #[serde(default)]
+    attachments: Vec<AttachmentRef>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FetchFilePayload {
+    file_id: String,
+    step_id: String,
+    attempt: u32,
+    path: String,
 }
 
 pub struct PollerConfig {
@@ -54,6 +70,12 @@ pub async fn run(
     config: PollerConfig,
     shutdown: CancellationToken,
 ) {
+    // `fetch_file` uploads can take minutes. They run in their own tasks so
+    // the poll loop keeps ticking (the platform shows "Connected" only while
+    // polls keep arriving), and an action stays pending until acked, so this
+    // set stops each one from being started again on every tick.
+    let fetching: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+
     loop {
         tokio::select! {
             _ = shutdown.cancelled() => return,
@@ -69,11 +91,111 @@ pub async fn run(
         };
 
         for action in actions {
+            if action.kind == "fetch_file" {
+                spawn_fetch_file(&client, &store, &scheduler, &fetching, action);
+                continue;
+            }
             if let Err(e) = handle_action(&client, &store, &scheduler, &action).await {
                 tracing::warn!(action_id = %action.id, "platform poller: action handling failed: {e}");
             }
         }
     }
+}
+
+/// Start handling a `fetch_file` action in the background, unless this action
+/// is already being handled.
+fn spawn_fetch_file(
+    client: &Arc<PlatformClient>,
+    store: &Arc<dyn StateStore>,
+    scheduler: &Arc<Scheduler>,
+    fetching: &Arc<Mutex<HashSet<String>>>,
+    action: Action,
+) {
+    let first_time = fetching.lock().unwrap().insert(action.id.clone());
+    if !first_time {
+        return;
+    }
+    let client = client.clone();
+    let store = store.clone();
+    let scheduler = scheduler.clone();
+    let fetching = fetching.clone();
+    tokio::spawn(async move {
+        if let Err(e) = handle_fetch_file(&client, &store, &scheduler, &action).await {
+            // Transport trouble talking to the platform: the action is still
+            // pending, so a later tick will redo it (the upload is idempotent).
+            tracing::warn!(action_id = %action.id, "fetch_file handling failed: {e}");
+        }
+        fetching.lock().unwrap().remove(&action.id);
+    });
+}
+
+/// Upload one produced file for the platform. Success acks with what was
+/// stored; any failure deletes the action *with the reason*, which is what
+/// the user sees next to the file.
+async fn handle_fetch_file(
+    client: &PlatformClient,
+    store: &Arc<dyn StateStore>,
+    scheduler: &Arc<Scheduler>,
+    action: &Action,
+) -> Result<(), PollerError> {
+    let payload: FetchFilePayload = match serde_json::from_value(action.payload.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(action_id = %action.id, "malformed fetch_file payload: {e}");
+            client
+                .delete_action_with_reason(
+                    &action.id,
+                    &format!("malformed fetch_file payload: {e}"),
+                )
+                .await?;
+            return Ok(());
+        }
+    };
+    let idempotency_key = format!("{PLATFORM_IDEMPOTENCY_PREFIX}{}", action.run_id);
+    let run_id = match store.find_by_idempotency_key(&idempotency_key).await {
+        Ok(Some(id)) => id,
+        _ => {
+            client
+                .delete_action_with_reason(&action.id, "run is not known to this runtime")
+                .await?;
+            return Ok(());
+        }
+    };
+
+    let outcome = files::fetch_file(
+        store.clone(),
+        scheduler.clone(),
+        FetchFileRequest {
+            run_id,
+            file_id: payload.file_id,
+            step_id: payload.step_id,
+            attempt: payload.attempt,
+            path: payload.path,
+        },
+    )
+    .await;
+    match outcome {
+        Ok(pushed) => {
+            client
+                .ack_action_with_body(
+                    &action.id,
+                    &serde_json::json!({
+                        "size": pushed.size,
+                        "sha256": pushed.sha256,
+                        "gzip": pushed.gzip,
+                        "content_type": pushed.content_type,
+                    }),
+                )
+                .await?;
+        }
+        Err(e) => {
+            tracing::warn!(action_id = %action.id, "fetch_file failed: {e}");
+            client
+                .delete_action_with_reason(&action.id, &e.to_string())
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -143,6 +265,7 @@ async fn handle_trigger_run(
             inputs: payload.inputs,
             trigger: serde_json::json!({ "source": "platform", "platform_run_id": payload.run_id }),
             idempotency_key: Some(idempotency_key),
+            attachments: payload.attachments,
         },
     )
     .await;
@@ -215,7 +338,7 @@ async fn handle_approve_reject(
         serde_json::from_value(action.payload.clone()).unwrap_or_default();
 
     let outcome = if is_approve {
-        approvals::approve_step(
+        approvals::approve_step_with_attachments(
             store.clone(),
             scheduler.clone(),
             ApproveRequest {
@@ -223,11 +346,12 @@ async fn handle_approve_reject(
                 step_id: payload.step_id.clone(),
                 comment: payload.comment.clone(),
             },
+            payload.attachments.clone(),
         )
         .await
         .map(|_| ())
     } else {
-        approvals::reject_step(
+        approvals::reject_step_with_attachments(
             store.clone(),
             scheduler.clone(),
             RejectRequest {
@@ -235,6 +359,7 @@ async fn handle_approve_reject(
                 step_id: payload.step_id.clone(),
                 feedback: payload.feedback.clone().unwrap_or_default(),
             },
+            payload.attachments.clone(),
         )
         .await
         .map(|_| ())
@@ -257,6 +382,15 @@ async fn handle_approve_reject(
         Err(ApprovalError::AmbiguousStep) => {
             tracing::warn!(action_id = %action.id, "ambiguous approval target, deleting");
             client.delete_action(&action.id).await?;
+        }
+        // An attached file could not be delivered. The step was not touched
+        // and is still waiting; tell the user why and drop the action (a
+        // blind retry would fail the same way).
+        Err(ApprovalError::AttachmentDelivery(reason)) => {
+            tracing::warn!(action_id = %action.id, "attachment delivery failed: {reason}");
+            client
+                .delete_action_with_reason(&action.id, &reason)
+                .await?;
         }
         Err(ApprovalError::Store(e)) => {
             tracing::error!(action_id = %action.id, "store error resolving approval: {e}");

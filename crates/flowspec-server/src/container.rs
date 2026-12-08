@@ -2,8 +2,9 @@ use crate::config::Config;
 use crate::devkitd::{DevkitdClient, DevkitdClientConfig};
 use crate::flows::FsFlowSource;
 use crate::platform::PlatformClient;
+use crate::platform::files::PlatformFileUrls;
 use crate::state::SqliteStore;
-use flowspec_app::ports::{Devkitd, FlowSource, SchedulerConfig, StateStore};
+use flowspec_app::ports::{Devkitd, FileUrls, FlowSource, NoFileUrls, SchedulerConfig, StateStore};
 use flowspec_app::scheduler::Scheduler;
 use std::path::Path;
 use std::sync::Arc;
@@ -48,16 +49,24 @@ impl Container {
             executor_cli_tool: config.executor.cli_tool.clone(),
             executor_reject_args: config.executor.reject_args.clone(),
         };
-        let scheduler = Arc::new(Scheduler::new(
-            state_store.clone(),
-            devkitd.clone(),
-            scheduler_config.clone(),
-        ));
-
         let platform_client = config
             .platform
             .as_ref()
             .map(|p| Arc::new(PlatformClient::new(p)));
+
+        let mut scheduler = Scheduler::new(
+            state_store.clone(),
+            devkitd.clone(),
+            scheduler_config.clone(),
+        );
+        if let Some(files) = &config.files {
+            let urls: Arc<dyn FileUrls> = match &platform_client {
+                Some(client) => Arc::new(PlatformFileUrls::new(client.clone())),
+                None => Arc::new(NoFileUrls),
+            };
+            scheduler = scheduler.with_files(files.settings(), urls);
+        }
+        let scheduler = Arc::new(scheduler);
 
         Ok(Container {
             config,

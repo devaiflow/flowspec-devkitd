@@ -23,6 +23,11 @@ fmt:
 tracer:
     cargo test -p flowspec-server --test tracer -- --ignored --nocapture
 
+# Run the live file attachments + agent outputs check against a live devkitd
+# (needs FLOWSPEC_FILES_SHARED_ROOT; see tests/files_live.rs).
+files:
+    cargo test -p flowspec-server --test files_live -- --ignored --nocapture
+
 # Run the live create-feature -> containers-up -> opencode -> claude chain
 # against a live devkitd (docs/devkitd-dev.md). Real side effects.
 chain:

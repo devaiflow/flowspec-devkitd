@@ -91,6 +91,65 @@ pub struct Config {
     /// / etc. (double underscore -- see `Env::prefixed(..).split("__")` below).
     #[serde(default)]
     pub platform: Option<PlatformConfig>,
+    /// Absent = file attachments and agent-output listings are disabled.
+    /// When set, the three tools must exist in devkitd or startup fails.
+    /// Env: `FLOWSPEC_FILES__RECEIVE_TOOL` etc.
+    #[serde(default)]
+    pub files: Option<FilesConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FilesConfig {
+    #[serde(default = "default_receive_tool")]
+    pub receive_tool: String,
+    #[serde(default = "default_list_tool")]
+    pub list_tool: String,
+    #[serde(default = "default_send_tool")]
+    pub send_tool: String,
+    /// Largest attachment accepted, reported to the platform as a capability.
+    /// Keep it equal to devkitd's `INBOX_MAX_BYTES`.
+    #[serde(default = "default_files_max_bytes")]
+    pub max_bytes: u64,
+    /// Extensions accepted (lowercase, no dot), reported to the platform.
+    /// Keep it equal to devkitd's `INBOX_ALLOWED_EXT`; empty = any.
+    #[serde(default = "default_files_allowed_ext")]
+    pub allowed_ext: Vec<String>,
+}
+
+impl FilesConfig {
+    pub fn settings(&self) -> flowspec_app::ports::FilesSettings {
+        flowspec_app::ports::FilesSettings {
+            receive_tool: self.receive_tool.clone(),
+            list_tool: self.list_tool.clone(),
+            send_tool: self.send_tool.clone(),
+        }
+    }
+
+    /// Body of `PUT /api/agent/v1/runtime`.
+    pub fn capabilities(&self) -> serde_json::Value {
+        serde_json::json!({
+            "files": { "max_bytes": self.max_bytes, "allowed_ext": self.allowed_ext }
+        })
+    }
+}
+
+fn default_receive_tool() -> String {
+    "inbox-fetch".to_string()
+}
+fn default_list_tool() -> String {
+    "scope-list".to_string()
+}
+fn default_send_tool() -> String {
+    "scope-push".to_string()
+}
+fn default_files_max_bytes() -> u64 {
+    26_214_400
+}
+fn default_files_allowed_ext() -> Vec<String> {
+    "md,markdown,txt,pdf,png,jpg,jpeg,gif,webp,svg,json,jsonl,yaml,yml,toml,csv,tsv,html,xml,log,diff,patch"
+        .split(',')
+        .map(String::from)
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]

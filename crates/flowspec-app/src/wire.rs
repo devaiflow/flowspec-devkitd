@@ -137,6 +137,52 @@ impl From<&crate::ports::DevkitdError> for JobFailure {
     }
 }
 
+/// One file a `cli` step left on the devkitd host, by reference (never
+/// content): `uri` is `devkitd:<path relative to the feature scope>`, an
+/// opaque handle the platform echoes back to ask for the bytes. Mirrors the
+/// spec's `StepRun.artifacts` entry, plus `role`/`size`/`mtime` extras.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct StepArtifact {
+    pub uri: String,
+    /// Always `file` today (the spec also allows `commit`).
+    pub kind: String,
+    /// `output` (what the agent wrote) or `log` (prompt, response, stream,
+    /// meta, container log, build).
+    pub role: String,
+    pub size: u64,
+    /// Unix seconds.
+    pub mtime: i64,
+}
+
+/// What `send_tool` (scope-push) reports after uploading one file. `gzip`
+/// says the stored body is gzip-compressed (the platform serves it with
+/// `Content-Encoding: gzip`); `sha256` and `size` are of the original file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PushedFile {
+    pub size: u64,
+    pub sha256: String,
+    pub gzip: bool,
+    pub content_type: Option<String>,
+}
+
+impl PushedFile {
+    /// Parse scope-push's stdout JSON. `None` when a required field is
+    /// missing or has the wrong type.
+    pub fn from_scope_push(output: &Value) -> Option<Self> {
+        let o = output.as_object()?;
+        Some(Self {
+            size: o.get("size")?.as_u64()?,
+            sha256: o.get("sha256")?.as_str()?.to_string(),
+            gzip: o.get("gzip")?.as_bool()?,
+            content_type: o
+                .get("content_type")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+        })
+    }
+}
+
 /// Render `value` as text and truncate to `max_chars`, char-boundary-safe.
 /// `bytes` reports the size of the full untruncated rendering.
 pub fn summarize_output(value: &Value, max_chars: usize) -> OutputSummary {

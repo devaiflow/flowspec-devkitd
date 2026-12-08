@@ -51,6 +51,7 @@ fn running_step(step_id: &str, attempt: u32, job_id: Option<&str>) -> StepRecord
         job_id: job_id.map(|s| s.into()),
         with_resolved: Some(json!({"cli": "claude-code"})),
         failure_detail: None,
+        artifacts: Vec::new(),
     }
 }
 
@@ -476,4 +477,61 @@ async fn opening_a_pre_migration_database_adds_the_missing_columns() {
     assert_eq!(hooks[0].hook, "create-feature");
     // Old rows (and this one, since we passed None) read back with no detail.
     assert!(hooks[0].failure_detail.is_none());
+}
+
+#[tokio::test]
+async fn attachments_round_trip_and_are_added_once_per_id() {
+    use flowspec_app::ports::AttachmentRef;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("flowspec.db")).unwrap();
+    let flow = load_flow("linear.yaml");
+    let run_id = store.create_run(new_run_for(&flow, None)).await.unwrap();
+
+    // A run created without attachments loads with an empty list.
+    assert!(
+        store
+            .load_run(&run_id)
+            .await
+            .unwrap()
+            .attachments
+            .is_empty()
+    );
+
+    let launch = AttachmentRef {
+        id: "fil_1".into(),
+        name: "spec.md".into(),
+        mime: Some("text/markdown".into()),
+        size: Some(12),
+        sha256: Some("ab".repeat(32)),
+        description: Some("my spec".into()),
+        step_id: None,
+    };
+    let gate = AttachmentRef {
+        id: "fil_2".into(),
+        name: "fix.md".into(),
+        mime: None,
+        size: None,
+        sha256: None,
+        description: None,
+        step_id: Some("plan".into()),
+    };
+    store
+        .apply(
+            &run_id,
+            vec![Mutation::AddAttachments(vec![launch.clone()])],
+        )
+        .await
+        .unwrap();
+    // Re-adding fil_1 is a no-op; fil_2 is appended after it.
+    store
+        .apply(
+            &run_id,
+            vec![Mutation::AddAttachments(vec![launch.clone(), gate.clone()])],
+        )
+        .await
+        .unwrap();
+
+    let loaded = store.load_run(&run_id).await.unwrap();
+    assert_eq!(loaded.attachments, vec![launch, gate]);
 }

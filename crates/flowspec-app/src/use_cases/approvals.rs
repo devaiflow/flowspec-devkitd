@@ -1,4 +1,6 @@
-use crate::ports::{Mutation, RunEventRecord, RunEventType, RunId, StateStore, StoreError};
+use crate::ports::{
+    AttachmentRef, Mutation, RunEventRecord, RunEventType, RunId, StateStore, StoreError,
+};
 use crate::scheduler::Scheduler;
 use flowspec_domain::run::types::{Event, StepStatus};
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,10 @@ pub enum ApprovalError {
     AmbiguousStep,
     #[error("step '{0}' is not waiting approval")]
     NotWaiting(String),
+    /// A file attached to the answer could not be delivered. The step is
+    /// untouched and still waiting, so the answer can be sent again.
+    #[error("{0}")]
+    AttachmentDelivery(String),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -60,8 +66,23 @@ pub async fn approve_step(
     scheduler: Arc<Scheduler>,
     req: ApproveRequest,
 ) -> Result<ApprovalResponse, ApprovalError> {
+    approve_step_with_attachments(store, scheduler, req, Vec::new()).await
+}
+
+/// Like `approve_step`, with files the human attached to the answer. They are
+/// delivered to the agent's inbox first; if that fails nothing is resolved.
+pub async fn approve_step_with_attachments(
+    store: Arc<dyn StateStore>,
+    scheduler: Arc<Scheduler>,
+    req: ApproveRequest,
+    attachments: Vec<AttachmentRef>,
+) -> Result<ApprovalResponse, ApprovalError> {
     let run_id = req.run_id;
     let step_id = resolve_step_id(store.clone(), &run_id, req.step_id).await?;
+    scheduler
+        .deliver_gate_attachments(&run_id, &step_id, &attachments)
+        .await
+        .map_err(ApprovalError::AttachmentDelivery)?;
     let _ = store
         .apply(
             &run_id,
@@ -90,8 +111,23 @@ pub async fn reject_step(
     scheduler: Arc<Scheduler>,
     req: RejectRequest,
 ) -> Result<ApprovalResponse, ApprovalError> {
+    reject_step_with_attachments(store, scheduler, req, Vec::new()).await
+}
+
+/// Like `reject_step`, with files attached to the feedback. See
+/// `approve_step_with_attachments`.
+pub async fn reject_step_with_attachments(
+    store: Arc<dyn StateStore>,
+    scheduler: Arc<Scheduler>,
+    req: RejectRequest,
+    attachments: Vec<AttachmentRef>,
+) -> Result<ApprovalResponse, ApprovalError> {
     let run_id = req.run_id;
     let step_id = resolve_step_id(store.clone(), &run_id, req.step_id).await?;
+    scheduler
+        .deliver_gate_attachments(&run_id, &step_id, &attachments)
+        .await
+        .map_err(ApprovalError::AttachmentDelivery)?;
     let _ = store
         .apply(
             &run_id,
