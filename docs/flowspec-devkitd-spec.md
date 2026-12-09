@@ -46,7 +46,9 @@ Inbound MCP auth is deferred; the intended perimeter is Tailscale.
 
 ---
 
-**`retry_step`** (MCP tool, and the platform's `retry_step` action): starts a new attempt of a `failed` step on a `failed` run, plus any step cancelled along with it, using the run's stored flow and inputs. The run then continues normally and its `timeout` counts from the retry. `before_run` hooks are not repeated.
+**`retry_step`** (MCP tool, and the platform's `retry_step` action): starts a new attempt of a `failed` step on a `failed` run, plus any step cancelled along with it, using the run's stored flow and inputs. The run then continues normally and its `timeout` counts from the retry. `before_run` hooks are not repeated. It applies to a failed run only: a step whose failure was handled by `on_failure` and never recovered still leaves the run `failed`, so it can be retried; a `completed` run cannot be reopened.
+
+Events carry the attempt they are about: `step_started` is `{ attempt, input, session }` (`session` is `continued` for a rejection re-run that resumes the agent's conversation, `new` otherwise) and `approval_resolved` includes the `attempt` that was answered.
 
 ## Configuration
 

@@ -1189,3 +1189,199 @@ async fn retry_is_refused_unless_the_run_and_step_failed() {
         Err(RetryError::RunNotFailed(_))
     ));
 }
+
+/// Every event of a run, oldest first, as (type name, step id, payload).
+async fn run_events(harness: &Harness, run_id: &RunId) -> Vec<(String, Option<String>, Value)> {
+    let mut events: Vec<_> = harness
+        .store
+        .unpushed_events(10_000)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|(id, _)| id == run_id)
+        .map(|(_, e)| e)
+        .collect();
+    events.sort_by_key(|e| e.sequence);
+    events
+        .into_iter()
+        .map(|e| (format!("{:?}", e.event_type), e.step_id, e.payload))
+        .collect()
+}
+
+fn ok_script() -> Script {
+    Script::Succeed(Value::String("PLAN.md".into()))
+}
+
+fn fail_script() -> Script {
+    Script::Fail(DevkitdError::ToolError {
+        stdout: String::new(),
+        stderr: "tests failed".into(),
+        exit_code: 1,
+    })
+}
+
+#[tokio::test]
+async fn step_started_and_approval_events_say_which_attempt_they_are_about() {
+    let scripts: HashMap<String, Script> = [
+        ("plan".into(), ok_script()),
+        ("implement".into(), Script::Succeed(Value::Null)),
+    ]
+    .into();
+    let harness = Harness::new(load_flows(&["human-loop.yaml"]), scripts);
+    let run_id = harness
+        .start(
+            "human-loop",
+            serde_json::json!({ "message": "add feature" }),
+        )
+        .await;
+    sleep(Duration::from_millis(50)).await;
+    approvals::reject_step(
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        approvals::RejectRequest {
+            run_id: run_id.clone(),
+            step_id: Some("plan".into()),
+            feedback: "missing edge case".into(),
+        },
+    )
+    .await
+    .unwrap();
+    sleep(Duration::from_millis(100)).await;
+    approvals::approve_step(
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        approvals::ApproveRequest {
+            run_id: run_id.clone(),
+            step_id: Some("plan".into()),
+            comment: Some("ok".into()),
+        },
+    )
+    .await
+    .unwrap();
+    harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+    sleep(Duration::from_millis(50)).await;
+
+    let events = run_events(&harness, &run_id).await;
+    let started: Vec<&Value> = events
+        .iter()
+        .filter(|(t, step, _)| t == "StepStarted" && step.as_deref() == Some("plan"))
+        .map(|(_, _, p)| p)
+        .collect();
+    assert_eq!(started.len(), 2, "{events:#?}");
+    assert_eq!(started[0]["attempt"], 1);
+    assert_eq!(started[0]["input"], "add feature");
+    assert_eq!(started[0]["session"], "new");
+    // The re-run: its own attempt, the feedback in its prompt, same conversation.
+    assert_eq!(started[1]["attempt"], 2);
+    assert!(
+        started[1]["input"]
+            .as_str()
+            .unwrap()
+            .contains("Feedback: missing edge case")
+    );
+    assert_eq!(started[1]["session"], "continued");
+
+    let resolved: Vec<&Value> = events
+        .iter()
+        .filter(|(t, _, _)| t == "ApprovalResolved")
+        .map(|(_, _, p)| p)
+        .collect();
+    assert_eq!(resolved.len(), 2, "{events:#?}");
+    assert_eq!(resolved[0]["decision"], "rejected");
+    assert_eq!(resolved[0]["attempt"], 1);
+    assert_eq!(resolved[1]["decision"], "approved");
+    assert_eq!(resolved[1]["attempt"], 2);
+}
+
+#[tokio::test]
+async fn attempt_numbers_count_every_start_and_are_not_reused_on_a_failure_loop_back() {
+    // test fails -> on_failure goes back to implement -> test runs again.
+    let scripts: HashMap<String, Script> = [
+        ("implement".into(), ok_script()),
+        (
+            "test".into(),
+            Script::Sequence(vec![fail_script(), ok_script()]),
+        ),
+    ]
+    .into();
+    let harness = Harness::new(load_flows(&["failure-routing.yaml"]), scripts);
+    let run_id = harness.start("failure-routing", Value::Null).await;
+    let status = harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+    assert_eq!(status.phase, "completed");
+    sleep(Duration::from_millis(50)).await;
+
+    let events = run_events(&harness, &run_id).await;
+    let started: Vec<(String, u64)> = events
+        .iter()
+        .filter(|(t, _, _)| t == "StepStarted")
+        .map(|(_, step, p)| (step.clone().unwrap(), p["attempt"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        started,
+        vec![
+            ("implement".to_string(), 1),
+            ("test".to_string(), 1),
+            ("implement".to_string(), 2),
+            ("test".to_string(), 2),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failure_handled_by_on_failure_ends_the_run_failed_and_can_be_retried() {
+    let scripts: HashMap<String, Script> = [
+        ("implement".into(), ok_script()),
+        (
+            "test".into(),
+            Script::Sequence(vec![fail_script(), ok_script()]),
+        ),
+        ("report".into(), Script::Succeed(Value::Null)),
+    ]
+    .into();
+    let harness = Harness::new(load_flows(&["failure-side-path.yaml"]), scripts);
+    let run_id = harness.start("failure-side-path", Value::Null).await;
+
+    // `report` ran (the on_failure path) but `test` never recovered: failed.
+    let status = harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+    assert_eq!(status.phase, "failed");
+    let record = harness.store.load_run(&run_id).await.unwrap();
+    let latest: HashMap<&str, StepStatus> = record
+        .latest_steps()
+        .into_iter()
+        .map(|s| (s.run.step_id.as_str(), s.run.status))
+        .collect();
+    assert_eq!(latest["report"], StepStatus::Completed);
+    assert_eq!(latest["test"], StepStatus::Failed);
+
+    // Retrying the failed step continues through its success route.
+    let step = harness
+        .scheduler
+        .retry_step(run_id.clone(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(step, "test");
+    let status = harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+    assert_eq!(status.phase, "completed");
+    let record = harness.store.load_run(&run_id).await.unwrap();
+    let test_attempts: Vec<u32> = record
+        .steps
+        .iter()
+        .filter(|s| s.run.step_id == "test")
+        .map(|s| s.run.attempt)
+        .collect();
+    assert_eq!(test_attempts, vec![1, 2]);
+}
+
+#[tokio::test]
+async fn retry_is_refused_on_a_completed_run() {
+    let harness = Harness::new(load_flows(&["linear.yaml"]), HashMap::new());
+    let run_id = harness
+        .start("linear", serde_json::json!({ "message": "add feature" }))
+        .await;
+    let status = harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+    assert_eq!(status.phase, "completed");
+    assert!(matches!(
+        harness.scheduler.retry_step(run_id, None, None).await,
+        Err(RetryError::RunNotFailed(_))
+    ));
+}

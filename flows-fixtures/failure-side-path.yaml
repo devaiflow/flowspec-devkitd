@@ -1,0 +1,37 @@
+flow:
+  name: failure-side-path
+  version: 1.0.0
+  description: "test fails and its on_failure path runs a report step; nothing runs test again."
+  steps:
+    - id: implement
+      type: cli
+      with:
+        cli: claude-code
+        provider: anthropic
+        model: claude-sonnet-4-5
+        role: engineer
+        input: "Implement the feature"
+      on_success: test
+      on_failure: done
+
+    - id: test
+      type: cli
+      needs: [implement]
+      with:
+        cli: claude-code
+        provider: anthropic
+        model: claude-sonnet-4-5
+        role: test_runner
+        input: "Run the test suite"
+      on_success: done
+      on_failure: report
+
+    - id: report
+      type: cli
+      with:
+        cli: claude-code
+        provider: anthropic
+        model: claude-sonnet-4-5
+        role: reporter
+        input: "Report the failure"
+      on_success: done

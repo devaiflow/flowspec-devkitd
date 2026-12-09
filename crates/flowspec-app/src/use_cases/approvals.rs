@@ -78,7 +78,7 @@ pub async fn approve_step_with_attachments(
     attachments: Vec<AttachmentRef>,
 ) -> Result<ApprovalResponse, ApprovalError> {
     let run_id = req.run_id;
-    let step_id = resolve_step_id(store.clone(), &run_id, req.step_id).await?;
+    let (step_id, attempt) = resolve_step(store.clone(), &run_id, req.step_id).await?;
     scheduler
         .deliver_gate_attachments(&run_id, &step_id, &attachments)
         .await
@@ -90,7 +90,7 @@ pub async fn approve_step_with_attachments(
                 event_type: RunEventType::ApprovalResolved,
                 step_id: Some(step_id.clone()),
                 timestamp: SystemTime::now(),
-                payload: serde_json::json!({ "decision": "approved", "comment": req.comment.clone() }),
+                payload: serde_json::json!({ "decision": "approved", "comment": req.comment.clone(), "attempt": attempt }),
             })],
         )
         .await;
@@ -123,7 +123,7 @@ pub async fn reject_step_with_attachments(
     attachments: Vec<AttachmentRef>,
 ) -> Result<ApprovalResponse, ApprovalError> {
     let run_id = req.run_id;
-    let step_id = resolve_step_id(store.clone(), &run_id, req.step_id).await?;
+    let (step_id, attempt) = resolve_step(store.clone(), &run_id, req.step_id).await?;
     scheduler
         .deliver_gate_attachments(&run_id, &step_id, &attachments)
         .await
@@ -135,7 +135,7 @@ pub async fn reject_step_with_attachments(
                 event_type: RunEventType::ApprovalResolved,
                 step_id: Some(step_id.clone()),
                 timestamp: SystemTime::now(),
-                payload: serde_json::json!({ "decision": "rejected", "feedback": req.feedback.clone() }),
+                payload: serde_json::json!({ "decision": "rejected", "feedback": req.feedback.clone(), "attempt": attempt }),
             })],
         )
         .await;
@@ -151,24 +151,24 @@ pub async fn reject_step_with_attachments(
     Ok(ApprovalResponse { run_id, step_id })
 }
 
-async fn resolve_step_id(
+/// The step being answered and the attempt it is waiting on (the latest one).
+async fn resolve_step(
     store: Arc<dyn StateStore>,
     run_id: &RunId,
     explicit: Option<String>,
-) -> Result<String, ApprovalError> {
+) -> Result<(String, u32), ApprovalError> {
     let record = store.load_run(run_id).await?;
-    let waiting: Vec<String> = record
+    let waiting: Vec<(String, u32)> = record
         .latest_steps()
         .into_iter()
         .filter(|s| s.run.status == StepStatus::WaitingApproval)
-        .map(|s| s.run.step_id.clone())
+        .map(|s| (s.run.step_id.clone(), s.run.attempt))
         .collect();
 
     if let Some(id) = explicit {
-        if waiting.contains(&id) {
-            Ok(id)
-        } else {
-            Err(ApprovalError::NotWaiting(id))
+        match waiting.into_iter().find(|(step, _)| *step == id) {
+            Some(found) => Ok(found),
+            None => Err(ApprovalError::NotWaiting(id)),
         }
     } else if waiting.is_empty() {
         Err(ApprovalError::NoWaitingStep)

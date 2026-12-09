@@ -725,6 +725,14 @@ impl Scheduler {
         let step_id_for_insert = activation.step_id.clone();
         let attempt_for_insert = activation.attempt;
         let timeout_seconds = request.timeout_seconds;
+        // What the platform shows for this attempt: the exact prompt, and
+        // whether the agent resumes its earlier conversation (a rejection
+        // re-run with `session: continue`) or starts a fresh one.
+        let started_payload = step_started_payload(
+            activation.attempt,
+            &activation.input,
+            request.args.get("session").and_then(Value::as_str),
+        );
         let handle = tokio::spawn(async move {
             let step_id = activation.step_id.clone();
             let attempt = activation.attempt;
@@ -743,7 +751,7 @@ impl Scheduler {
                                 event_mutation(
                                     RunEventType::StepStarted,
                                     Some(step_id.clone()),
-                                    Value::Null,
+                                    started_payload,
                                 ),
                             ],
                         )
@@ -1655,6 +1663,18 @@ impl Scheduler {
 
 /// Builds a `Mutation::AppendEvent` for the platform run-event outbox.
 /// `timestamp` is always "now" -- events are pushed live, never backdated.
+/// Payload of `step_started`: `attempt` is the step's activation number in the
+/// run (1, then +1 on every start, never reused), `input` the prompt this
+/// attempt received, `session` whether the agent continues its earlier
+/// conversation. A continued conversation is still a new attempt.
+fn step_started_payload(attempt: u32, input: &str, session: Option<&str>) -> Value {
+    serde_json::json!({
+        "attempt": attempt,
+        "input": input,
+        "session": if session == Some("continue") { "continued" } else { "new" },
+    })
+}
+
 fn event_mutation(event_type: RunEventType, step_id: Option<String>, payload: Value) -> Mutation {
     Mutation::AppendEvent(RunEventRecord {
         event_type,

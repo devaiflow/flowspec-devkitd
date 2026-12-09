@@ -188,6 +188,10 @@ type StepType = "cli" | "subflow";
 
 The shell of a step — `id`, `type`, control fields, routing — is universal. What changes between step types is `with`.
 
+**Attempts.** `attempt` is the activation number of a step within a run. It starts at 1 and increases by 1 every time the step starts again, for any reason: automatic `retries`, an `on_reject` self-loop, an `on_failure` route back to it, or a manual retry. It is assigned when the step starts and never reused, and every attempt has its own prompt, output, files, answer and failure: nothing carries over from the previous one. An attempt that resumes the agent's earlier conversation (the rejection re-run, see `reject_input`) is still a new attempt.
+
+**Run phase after a handled failure.** A step whose latest attempt is `failed` makes the run `failed`, even when its `on_failure` route ran to the end. A run that recovers (the step later passes on a new attempt) ends `completed`. A failed run's failed step can be retried (see the runtime's `retry_step`); a completed run cannot be reopened.
+
 **`retries`** — Number of automatic re-executions when the step ends `failed` (never `failed_rejected`, never `cancelled`). Retries are exhausted *before* `on_failure` routing applies; each retry increments `attempt` and re-evaluates the original `input`. Default: 0.
 
 Richer retry policies (retry only on specific error kinds, backoff) are deliberately deferred to a future spec version.
@@ -375,7 +379,7 @@ When `build` succeeds, all three named steps activate at the same time. A single
 - A step without `human_loop` MUST NOT have `on_approve` or `on_reject`.
 - A step with `human_loop: true` MAY also have `on_failure`: if the step fails before reaching the approval gate, `on_failure` applies; if it succeeds and reaches approval, `on_approve`/`on_reject` apply.
 - If a step is the target of routing from more than one source, it MUST declare `needs:` listing those sources. Implicit joins are not allowed.
-- The set of routing edges across all steps MUST form a directed acyclic graph. Cycles are detected at flow-load time. (Self-loops via `on_reject: <same step>` are the one allowed exception, since rejection re-runs the same step with feedback.)
+- The routing edges `on_success`, `on_approve` and `on_reject` across all steps MUST form a directed acyclic graph. Cycles are detected at flow-load time. Two kinds of edge may loop back and are not counted: `on_reject: <same step>` (rejection re-runs the same step with feedback) and every `on_failure` edge (a failing step may route back to an earlier step, e.g. `test` failing sends the run back to `implement`).
 
 ---
 
@@ -558,7 +562,7 @@ Runtimes MUST perform the following checks at flow-load time and refuse to load 
 
 1. **Step ids unique** within the flow.
 2. **Routing targets exist** — every `on_*` and `needs:` value either references a defined step id or is the literal `"done"`.
-3. **DAG is acyclic** — except for the `on_reject: <self>` self-loop allowance.
+3. **DAG is acyclic** — over `on_success`, `on_approve` and `on_reject` edges. `on_reject: <self>` and `on_failure` edges may loop back.
 4. **Multi-target requires `needs:`** — if step X is the target of routing from more than one source, X must declare `needs:` listing those sources.
 5. **`needs:` matches sources** — every step in `X.needs` must route to X via some `on_*` field.
 6. **Type/with consistency** — `with` schema matches `type`. For `cli`, the universal fields (`cli`, `input`) are present. For `subflow`, `flow` is present.
@@ -685,6 +689,14 @@ type EventType =
   | "run_failed"
   | "run_cancelled";
 ```
+
+Payloads that identify an attempt:
+
+| Event | Payload |
+| --- | --- |
+| `step_started` | `{ attempt, input, session }`: the attempt number, the exact prompt this attempt received (after a rejection it carries the feedback), and `session`: `"continued"` when the agent resumes its earlier conversation, `"new"` otherwise |
+| `step_waiting_approval`, `step_completed`, `step_failed` | include `attempt` |
+| `approval_resolved` | `{ decision, comment \| feedback, attempt }`: `attempt` is the attempt that was answered |
 
 The `sequence` field gives total ordering for replay. With parallelism, events from different steps interleave; clients demultiplex on `step_id`. A client reconnecting after a network hiccup can request replay starting from `sequence: N+1`.
 
