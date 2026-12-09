@@ -146,6 +146,10 @@ pub enum Event {
     },
     RunDeadlineExceeded,
     CancelRequested,
+    /// A human asked to run a failed step again on a failed run.
+    RetryRequested {
+        step_id: String,
+    },
 }
 
 #[derive(Debug, Clone)]

@@ -21,11 +21,11 @@
 //! (gzip) to a URL on request.
 
 use async_trait::async_trait;
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Path, State};
 use axum::http::HeaderMap;
 use axum::routing::{get, put};
-use axum::Router;
 use flowspec_app::ports::{
     AttachmentRef, FileUrlError, FileUrls, FilesSettings, FlowSource, RunRecord, SchedulerConfig,
     StateStore,
@@ -83,7 +83,9 @@ impl FileUrls for LocalUrls {
         match file_id {
             "fil_in" => Ok(format!("{}/in/spec.md", self.base)),
             "fil_out" => Ok(format!("{}/out/fil_out", self.base)),
-            other => Err(FileUrlError::Unavailable(format!("unexpected file {other}"))),
+            other => Err(FileUrlError::Unavailable(format!(
+                "unexpected file {other}"
+            ))),
         }
     }
 }
@@ -195,14 +197,20 @@ async fn files_round_trip_against_live_devkitd() {
     })
     .await
     .expect("run did not finish within 120s -- is devkitd running?");
-    assert_eq!(record.phase, RunPhase::Completed, "steps: {:#?}", record.steps);
+    assert_eq!(
+        record.phase,
+        RunPhase::Completed,
+        "steps: {:#?}",
+        record.steps
+    );
 
     // 1. The attachment was delivered: the current version, plus this run's copy.
-    for delivered in [
-        scope.join("inbox/current/spec.md"),
-        scope.join("inbox/history").join(&run_id).join("spec.md"),
+    let delivered = scope.join("inbox/current/spec.md");
+    for path in [
+        &delivered,
+        &scope.join("inbox/history").join(&run_id).join("spec.md"),
     ] {
-        assert_eq!(std::fs::read_to_string(&delivered).unwrap(), SPEC_BODY);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), SPEC_BODY);
     }
     let manifest: Value =
         serde_json::from_str(&std::fs::read_to_string(scope.join("inbox/manifest.json")).unwrap())
@@ -254,6 +262,9 @@ async fn files_round_trip_against_live_devkitd() {
     let body = c.put_body.as_ref().expect("the platform received a PUT");
     assert_eq!(&body[..2], &[0x1f, 0x8b], "body is a gzip stream");
 
-    eprintln!("files-live: run {run_id} ok; delivered {delivered:?}, uploaded {} bytes", body.len());
+    eprintln!(
+        "files-live: run {run_id} ok; delivered {delivered:?}, uploaded {} bytes",
+        body.len()
+    );
     let _ = std::fs::remove_dir_all(&scope);
 }

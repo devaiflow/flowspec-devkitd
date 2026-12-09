@@ -12,6 +12,7 @@
 //! reads.
 
 use flowspec_app::ports::StoreError;
+use flowspec_app::scheduler::RetryError;
 use flowspec_app::use_cases::approvals::ApprovalError;
 use flowspec_app::use_cases::queries::QueryError;
 use flowspec_app::use_cases::start_flow::StartFlowError;
@@ -130,6 +131,20 @@ impl From<ApprovalError> for ToolFailure {
                 ),
             ),
         }
+    }
+}
+
+impl From<RetryError> for ToolFailure {
+    fn from(e: RetryError) -> Self {
+        let message = e.to_string();
+        let kind = match e {
+            RetryError::Store(e) => return e.into(),
+            RetryError::RunNotFailed(_) | RetryError::NoFailedStep => ErrorKind::InvalidPhase,
+            RetryError::AmbiguousStep => ErrorKind::AmbiguousStep,
+            RetryError::StepNotFailed(_) => ErrorKind::StepNotFound,
+            RetryError::Dispatch(_) => ErrorKind::Internal,
+        };
+        ToolFailure::new(kind, message)
     }
 }
 

@@ -29,6 +29,7 @@ pub fn validate(flow: &FlowDefinition) -> Vec<Violation> {
 
     unique_step_ids(flow, &mut out);
     type_with_consistency(flow, &mut out);
+    cli_resolvable(flow, &mut out);
     routing_targets_exist(flow, &mut out);
     exactly_one_entry_step(flow, &mut out);
     acyclic(flow, &mut out);
@@ -66,6 +67,26 @@ fn type_with_consistency(flow: &FlowDefinition, out: &mut Vec<Violation>) {
                     "step '{}' has type '{}' but its 'with' block doesn't match that type's required shape",
                     step.id,
                     step.type_name()
+                ),
+            ));
+        }
+    }
+}
+
+fn cli_resolvable(flow: &FlowDefinition, out: &mut Vec<Violation>) {
+    if flow.defaults.cli.as_deref().is_some_and(|c| !c.is_empty()) {
+        return;
+    }
+    for step in &flow.steps {
+        if let Some(StepWith::Cli { with }) = step.kind()
+            && with.cli.as_deref().is_none_or(str::is_empty)
+        {
+            out.push(v(
+                "cli_resolvable",
+                Some(&step.id),
+                format!(
+                    "step '{}' has no cli and the flow has no defaults.cli",
+                    step.id
                 ),
             ));
         }

@@ -64,6 +64,10 @@ pub struct RunRecord {
     /// into the feature's inbox.
     #[serde(default)]
     pub attachments: Vec<AttachmentRef>,
+    /// When the run was last retried by hand. The run `timeout` counts from
+    /// here instead of `created_at`.
+    #[serde(default)]
+    pub retried_at: Option<SystemTime>,
 }
 
 /// One user attachment as the platform describes it (no URL: that is asked
@@ -310,6 +314,7 @@ pub enum Mutation {
     },
     SetRunPhase(RunPhase),
     SetRunCancelled,
+    SetRunRetried(SystemTime),
     RecordHookRun(HookRunRecord),
     AppendEvent(RunEventRecord),
     /// Append attachments to the run (launch or gate). Idempotent per

@@ -97,3 +97,19 @@ async fn flow_doc_with_missing_step_input_is_rejected_not_panicking() {
         "a cli step with no input must fail validation, not silently pass"
     );
 }
+
+#[test]
+fn step_without_cli_needs_defaults_cli() {
+    let violations = |defaults: serde_json::Value| {
+        let file: FlowFile = serde_json::from_value(json!({ "flow": {
+            "name": "t", "version": "1.0.0", "defaults": defaults,
+            "steps": [{ "id": "plan", "type": "cli", "with": { "input": "go" }, "on_success": "done" }]
+        }}))
+        .expect("flow_doc must deserialize");
+        validate::validate(&file.into_definitions().remove(0))
+    };
+    assert!(violations(json!({ "cli": "claude" })).is_empty());
+    let missing = violations(json!({}));
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert_eq!(missing[0].rule, "cli_resolvable");
+}

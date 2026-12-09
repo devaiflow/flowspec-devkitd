@@ -12,7 +12,9 @@ CREATE TABLE IF NOT EXISTS runs (
     idempotency_key TEXT NULL,
     -- JSON array of AttachmentRef. Added after the initial schema: new
     -- databases get it here, existing ones via ensure_column in SqliteStore::open.
-    attachments TEXT NULL
+    attachments TEXT NULL,
+    -- Last manual retry (epoch seconds). Same ensure_column migration.
+    retried_at INTEGER NULL
 );
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_idempotency_key

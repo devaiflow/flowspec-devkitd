@@ -1,5 +1,5 @@
-use flowspec_app::ports::{RunId, SchedulerConfig, StateStore};
-use flowspec_app::scheduler::Scheduler;
+use flowspec_app::ports::{DevkitdError, RunId, SchedulerConfig, StateStore};
+use flowspec_app::scheduler::{RetryError, Scheduler};
 use flowspec_app::testkit::{FakeDevkitd, InMemoryFlowSource, InMemoryStateStore, Script};
 use flowspec_app::use_cases::{
     approvals, cancel_run, queries, start_flow, start_flow::StartFlowRequest,
@@ -1094,4 +1094,98 @@ async fn fake_devkitd_reports_configured_tools() {
         tools,
         vec!["inbox-fetch".to_string(), "scope-list".to_string()]
     );
+}
+
+/// plan succeeds, implement fails once and succeeds on the second try.
+fn fails_once() -> HashMap<String, Script> {
+    [
+        (
+            "plan".into(),
+            Script::Succeed(Value::String("PLAN.md".into())),
+        ),
+        (
+            "implement".into(),
+            Script::Sequence(vec![
+                Script::Fail(DevkitdError::ToolError {
+                    stdout: String::new(),
+                    stderr: "boom".into(),
+                    exit_code: 1,
+                }),
+                Script::Succeed(Value::Null),
+            ]),
+        ),
+    ]
+    .into()
+}
+
+#[tokio::test]
+async fn retry_runs_only_the_failed_step_and_completes_the_run() {
+    let harness = Harness::new(load_flows(&["linear.yaml"]), fails_once());
+    let run_id = harness
+        .start("linear", serde_json::json!({ "message": "add feature" }))
+        .await;
+    let status = harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+    assert_eq!(status.phase, "failed");
+
+    let step = harness
+        .scheduler
+        .retry_step(run_id.clone(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(step, "implement");
+    let status = harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+    assert_eq!(status.phase, "completed");
+
+    let record = harness.store.load_run(&run_id).await.unwrap();
+    let attempts: Vec<(&str, u32)> = record
+        .steps
+        .iter()
+        .map(|s| (s.run.step_id.as_str(), s.run.attempt))
+        .collect();
+    assert_eq!(attempts.len(), 3, "{attempts:?}");
+    assert!(attempts.contains(&("implement", 2)), "{attempts:?}");
+    let inputs: Vec<_> = record
+        .steps
+        .iter()
+        .filter(|s| s.run.step_id == "implement")
+        .map(|s| s.run.input_resolved.as_deref())
+        .collect();
+    assert_eq!(inputs, vec![Some("PLAN.md"), Some("PLAN.md")]);
+}
+
+#[tokio::test]
+async fn retry_is_refused_unless_the_run_and_step_failed() {
+    let harness = Harness::new(load_flows(&["linear.yaml"]), fails_once());
+    let run_id = harness
+        .start("linear", serde_json::json!({ "message": "add feature" }))
+        .await;
+    harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+
+    assert!(matches!(
+        harness
+            .scheduler
+            .retry_step(run_id.clone(), Some("plan".into()), None)
+            .await,
+        Err(RetryError::StepNotFailed(_))
+    ));
+
+    harness
+        .scheduler
+        .retry_step(run_id.clone(), Some("implement".into()), Some(1))
+        .await
+        .unwrap();
+    harness.wait_terminal(&run_id, Duration::from_secs(2)).await;
+    // A redelivered request for the same failed attempt changes nothing.
+    harness
+        .scheduler
+        .retry_step(run_id.clone(), Some("implement".into()), Some(1))
+        .await
+        .unwrap();
+    let record = harness.store.load_run(&run_id).await.unwrap();
+    assert_eq!(record.steps.len(), 3);
+
+    assert!(matches!(
+        harness.scheduler.retry_step(run_id, None, None).await,
+        Err(RetryError::RunNotFailed(_))
+    ));
 }

@@ -46,6 +46,8 @@ Inbound MCP auth is deferred; the intended perimeter is Tailscale.
 
 ---
 
+**`retry_step`** (MCP tool, and the platform's `retry_step` action): starts a new attempt of a `failed` step on a `failed` run, plus any step cancelled along with it, using the run's stored flow and inputs. The run then continues normally and its `timeout` counts from the retry. `before_run` hooks are not repeated.
+
 ## Configuration
 
 `config.rs` loads `~/.flowspec/config.yaml` and layers `FLOWSPEC_*`-prefixed environment variables on top (env wins). Fields:

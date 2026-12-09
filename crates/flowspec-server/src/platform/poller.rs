@@ -7,7 +7,7 @@
 
 use super::client::{Action, PlatformClient};
 use flowspec_app::ports::{AttachmentRef, StateStore};
-use flowspec_app::scheduler::Scheduler;
+use flowspec_app::scheduler::{RetryError, Scheduler};
 use flowspec_app::use_cases::approvals::{self, ApprovalError, ApproveRequest, RejectRequest};
 use flowspec_app::use_cases::cancel_run::{self, CancelRunRequest};
 use flowspec_app::use_cases::files::{self, FetchFileRequest};
@@ -54,6 +54,13 @@ struct FetchFilePayload {
     step_id: String,
     attempt: u32,
     path: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RetryStepPayload {
+    step_id: String,
+    /// The failed attempt the user saw.
+    attempt: u32,
 }
 
 pub struct PollerConfig {
@@ -215,6 +222,7 @@ async fn handle_action(
         "approve" => handle_approve_reject(client, store, scheduler, action, true).await,
         "reject" => handle_approve_reject(client, store, scheduler, action, false).await,
         "cancel" => handle_cancel(client, store, scheduler, action).await,
+        "retry_step" => handle_retry_step(client, store, scheduler, action).await,
         other => {
             tracing::warn!(action_id = %action.id, kind = %other, "unknown action kind, deleting");
             client.delete_action(&action.id).await?;
@@ -394,6 +402,51 @@ async fn handle_approve_reject(
         }
         Err(ApprovalError::Store(e)) => {
             tracing::error!(action_id = %action.id, "store error resolving approval: {e}");
+        }
+    }
+    Ok(())
+}
+
+async fn handle_retry_step(
+    client: &PlatformClient,
+    store: &Arc<dyn StateStore>,
+    scheduler: &Arc<Scheduler>,
+    action: &Action,
+) -> Result<(), PollerError> {
+    let payload: RetryStepPayload = match serde_json::from_value(action.payload.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::warn!(action_id = %action.id, "malformed retry_step payload: {e}");
+            client
+                .delete_action_with_reason(&action.id, "malformed retry request")
+                .await?;
+            return Ok(());
+        }
+    };
+    let idempotency_key = format!("{PLATFORM_IDEMPOTENCY_PREFIX}{}", action.run_id);
+    let run_id = match store.find_by_idempotency_key(&idempotency_key).await {
+        Ok(Some(id)) => id,
+        _ => {
+            client
+                .delete_action_with_reason(&action.id, "run is not known to this runtime")
+                .await?;
+            return Ok(());
+        }
+    };
+    match scheduler
+        .retry_step(run_id, Some(payload.step_id), Some(payload.attempt))
+        .await
+    {
+        Ok(_) => client.ack_action(&action.id, None).await?,
+        // Leave it pending and try again on a later tick.
+        Err(RetryError::Store(e)) => {
+            tracing::error!(action_id = %action.id, "store error retrying step: {e}");
+        }
+        Err(e) => {
+            tracing::warn!(action_id = %action.id, "retry_step refused: {e}");
+            client
+                .delete_action_with_reason(&action.id, &e.to_string())
+                .await?;
         }
     }
     Ok(())

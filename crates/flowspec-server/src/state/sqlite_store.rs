@@ -93,6 +93,7 @@ fn apply_schema(conn: &mut Connection) -> Result<(), StoreError> {
     ensure_column(conn, "hook_runs", "failure_detail", "TEXT NULL")?;
     ensure_column(conn, "runs", "attachments", "TEXT NULL")?;
     ensure_column(conn, "step_runs", "artifacts", "TEXT NULL")?;
+    ensure_column(conn, "runs", "retried_at", "INTEGER NULL")?;
     Ok(())
 }
 
@@ -406,7 +407,7 @@ fn list_hook_runs_sync(
 fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, StoreError> {
     let run_row = conn
         .query_row(
-            "SELECT flow_name, flow_version, definition, inputs, trigger, phase, cancelled, created_at, updated_at, idempotency_key, attachments
+            "SELECT flow_name, flow_version, definition, inputs, trigger, phase, cancelled, created_at, updated_at, idempotency_key, attachments, retried_at
              FROM runs WHERE id = ?",
             [run_id],
             |row| {
@@ -422,6 +423,7 @@ fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, Store
                     row.get::<_, i64>(8)?,
                     row.get::<_, Option<String>>(9)?,
                     row.get::<_, Option<String>>(10)?,
+                    row.get::<_, Option<i64>>(11)?,
                 ))
             },
         )
@@ -441,6 +443,7 @@ fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, Store
         updated_at,
         idempotency_key,
         attachments_json,
+        retried_at,
     ) = run_row;
 
     let definition: FlowDefinition = from_json(&definition_json)?;
@@ -520,6 +523,7 @@ fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, Store
         idempotency_key,
         steps,
         attachments,
+        retried_at: retried_at.map(from_epoch),
     })
 }
 
@@ -710,6 +714,13 @@ fn apply_mutation(tx: &Transaction, run_id: &str, m: Mutation) -> Result<(), Sto
         Mutation::SetRunCancelled => {
             tx.execute("UPDATE runs SET cancelled = 1 WHERE id = ?", [run_id])
                 .map_err(|e| StoreError::Backend(e.to_string()))?;
+        }
+        Mutation::SetRunRetried(at) => {
+            tx.execute(
+                "UPDATE runs SET retried_at = ? WHERE id = ?",
+                (to_epoch(at), run_id),
+            )
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         }
         Mutation::RecordHookRun(hook) => {
             tx.execute(

@@ -130,6 +130,9 @@ impl InMemoryStateStore {
             Mutation::SetRunCancelled => {
                 run.cancelled = true;
             }
+            Mutation::SetRunRetried(at) => {
+                run.retried_at = Some(at);
+            }
             Mutation::SetStepFailureDetail {
                 step_id,
                 attempt,
@@ -253,6 +256,7 @@ impl StateStore for InMemoryStateStore {
                 idempotency_key: new.idempotency_key,
                 steps: Vec::new(),
                 attachments: Vec::new(),
+                retried_at: None,
             },
         );
         Ok(run_id)
