@@ -7,6 +7,7 @@ use flowspec_app::use_cases::queries::{
     self, FlowSummary, GetRunStatusRequest, GetStepOutputRequest, ListRunsRequest, PendingApproval,
     PendingApprovalsRequest, RunStatus, RunSummaryView, RunTreeNode, StepOutputResponse,
 };
+use flowspec_app::use_cases::retry_step::{self, RetryStepRequest, RetryStepResponse};
 use flowspec_app::use_cases::start_flow::{self, StartFlowRequest, StartFlowResponse};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::{
@@ -163,6 +164,17 @@ impl FlowspecServer {
             req,
         )
         .await?;
+        Ok(Json(response))
+    }
+
+    #[tool(
+        description = "Run a failed step of a failed run again, with the same flow and inputs; the run then continues from that step. Earlier steps and approvals are kept, and before_run hooks are not repeated. step_id is optional when exactly one step failed."
+    )]
+    async fn retry_step(
+        &self,
+        Parameters(req): Parameters<RetryStepRequest>,
+    ) -> Result<Json<RetryStepResponse>, ToolFailure> {
+        let response = retry_step::retry_step(self.container.scheduler.clone(), req).await?;
         Ok(Json(response))
     }
 

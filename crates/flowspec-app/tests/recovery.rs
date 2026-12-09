@@ -36,6 +36,7 @@ fn run_with_steps(run_id: &str, steps: Vec<StepRecord>) -> RunRecord {
         idempotency_key: None,
         steps,
         attachments: Vec::new(),
+        retried_at: None,
     }
 }
 

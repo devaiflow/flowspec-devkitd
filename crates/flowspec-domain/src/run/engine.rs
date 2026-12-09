@@ -34,6 +34,7 @@ pub fn decide(
         } => on_subflow_finished(flow, state, &step_id, phase, outputs),
         Event::RunDeadlineExceeded => on_deadline_exceeded(state),
         Event::CancelRequested => on_cancel_requested(state),
+        Event::RetryRequested { step_id } => on_retry_requested(state, &step_id),
     }
 }
 
@@ -476,4 +477,32 @@ fn on_cancel_requested(state: &RunState) -> Result<Vec<Command>, EngineError> {
     }
     commands.push(Command::MarkRunTerminal(RunPhase::Cancelled));
     Ok(commands)
+}
+
+/// A new attempt of the failed step, plus of every step that fail-fast
+/// cancelled with it (otherwise a fan-in could never complete). Each re-uses the
+/// input it was given before.
+fn on_retry_requested(state: &RunState, step_id: &str) -> Result<Vec<Command>, EngineError> {
+    let failed = state
+        .step(step_id)
+        .ok_or_else(|| EngineError::UnknownStep(step_id.to_string()))?;
+    if failed.status != StepStatus::Failed {
+        return Err(EngineError::IllegalTransition {
+            step: step_id.to_string(),
+            from: failed.status,
+            to: StepStatus::Running,
+        });
+    }
+    let activations = state
+        .steps
+        .iter()
+        .filter(|s| s.step_id == step_id || s.status == StepStatus::Cancelled)
+        .map(|s| StepActivation {
+            step_id: s.step_id.clone(),
+            attempt: s.attempt + 1,
+            input: s.input_resolved.clone().unwrap_or_default(),
+            reject_rerun: false,
+        })
+        .collect();
+    Ok(vec![Command::ActivateSteps(activations)])
 }

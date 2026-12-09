@@ -1,7 +1,7 @@
 use crate::ports::{
     AttachmentRef, Devkitd, FileUrls, FilesSettings, HookPhase as PortHookPhase, HookRunRecord,
     HookStatus, JobHandle, LivenessSink, Mutation, RunEventRecord, RunEventType, RunId, RunRecord,
-    SchedulerConfig, StartRequest, StateStore, StepRecord,
+    SchedulerConfig, StartRequest, StateStore, StepRecord, StoreError,
 };
 use crate::recovery::{RecoveryAction, RecoveryReason, recovery_plan};
 use crate::wire::JobFailure;
@@ -116,6 +116,82 @@ impl Scheduler {
         for follow_on in follow_ons {
             Box::pin(self.submit(run_id.clone(), follow_on)).await;
         }
+    }
+
+    /// Run a failed step of a failed run again, with the run's stored flow and
+    /// inputs, and let the flow continue from it. `before_run` hooks are not
+    /// repeated. `failed_attempt`, when given, makes a redelivered request a
+    /// no-op. Returns the step id.
+    pub async fn retry_step(
+        &self,
+        run_id: RunId,
+        step_id: Option<String>,
+        failed_attempt: Option<u32>,
+    ) -> Result<String, RetryError> {
+        if self.shutdown.is_cancelled() {
+            return Err(RetryError::Dispatch("runtime is shutting down".into()));
+        }
+        // Checked under the run lock so two requests cannot both dispatch.
+        let lock = self.run_lock(&run_id);
+        let _guard = lock.lock().await;
+        let mut record = self.store.load_run(&run_id).await?;
+
+        if let (Some(step), Some(attempt)) = (&step_id, failed_attempt)
+            && record
+                .steps
+                .iter()
+                .any(|s| &s.run.step_id == step && s.run.attempt > attempt)
+        {
+            return Ok(step.clone());
+        }
+        if record.phase != RunPhase::Failed {
+            return Err(RetryError::RunNotFailed(record.phase));
+        }
+        let failed: Vec<String> = record
+            .latest_steps()
+            .into_iter()
+            .filter(|s| s.run.status == StepStatus::Failed)
+            .map(|s| s.run.step_id.clone())
+            .collect();
+        let step_id = match step_id {
+            Some(id) if failed.contains(&id) => id,
+            Some(id) => return Err(RetryError::StepNotFailed(id)),
+            None => match failed.as_slice() {
+                [] => return Err(RetryError::NoFailedStep),
+                [only] => only.clone(),
+                _ => return Err(RetryError::AmbiguousStep),
+            },
+        };
+
+        let event = Event::RetryRequested {
+            step_id: step_id.clone(),
+        };
+        let now = SystemTime::now();
+        let commands = decide(&record.definition, &record.run_state(), event.clone(), now)
+            .map_err(|e| RetryError::Dispatch(e.to_string()))?;
+        self.store
+            .apply(
+                &run_id,
+                vec![
+                    Mutation::SetRunPhase(RunPhase::Running),
+                    Mutation::SetRunRetried(now),
+                ],
+            )
+            .await?;
+        record.phase = RunPhase::Running;
+        record.retried_at = Some(now);
+        if let Err(e) = self
+            .drive_commands(run_id.clone(), event, record.clone(), commands)
+            .await
+        {
+            // Don't leave a running run with nothing running in it.
+            self.store
+                .apply(&run_id, vec![Mutation::SetRunPhase(RunPhase::Failed)])
+                .await?;
+            return Err(RetryError::Dispatch(e.to_string()));
+        }
+        self.start_deadline_for_record(&record).await;
+        Ok(step_id)
     }
 
     /// Recovery at boot: turn every persisted running run into ordinary events.
@@ -1473,7 +1549,8 @@ impl Scheduler {
         let Some(secs) = parse_duration(timeout_str.as_str()) else {
             return;
         };
-        let deadline = record.created_at + Duration::from_secs(secs);
+        let started = record.retried_at.unwrap_or(record.created_at);
+        let deadline = started + Duration::from_secs(secs);
         let now = SystemTime::now();
         let delay = deadline.duration_since(now).unwrap_or(Duration::ZERO);
         let run_id = record.run_id.clone();
@@ -1684,6 +1761,22 @@ fn step_failed_payload(event: &Event, step_id: &str) -> Option<Value> {
         } if ev_step == step_id => Some(serde_json::json!({ "reason": reason })),
         _ => None,
     }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RetryError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("the run is {0:?}; only a failed run can be retried")]
+    RunNotFailed(RunPhase),
+    #[error("this run has no failed step to retry")]
+    NoFailedStep,
+    #[error("more than one step failed; step_id is required")]
+    AmbiguousStep,
+    #[error("step '{0}' is not in a failed state")]
+    StepNotFailed(String),
+    #[error("the retry could not start: {0}")]
+    Dispatch(String),
 }
 
 fn is_terminal(phase: RunPhase) -> bool {

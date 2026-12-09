@@ -605,6 +605,34 @@ expression: summary
       - run_id
       - step_id
     type: object
+- description: "Run a failed step of a failed run again, with the same flow and inputs; the run then continues from that step. Earlier steps and approvals are kept, and before_run hooks are not repeated. step_id is optional when exactly one step failed."
+  input_schema:
+    $schema: "https://json-schema.org/draft/2020-12/schema"
+    properties:
+      run_id:
+        description: "Id of the failed run, as returned by start_flow or list_runs."
+        type: string
+      step_id:
+        default: ~
+        description: The failed step to run again. Optional when exactly one step failed.
+        type:
+          - string
+          - "null"
+    required:
+      - run_id
+    type: object
+  name: retry_step
+  output_schema:
+    $schema: "https://json-schema.org/draft/2020-12/schema"
+    properties:
+      run_id:
+        type: string
+      step_id:
+        type: string
+    required:
+      - run_id
+      - step_id
+    type: object
 - description: "Start a run of a flow and return immediately with its run_id; the flow keeps executing in the background. Always send an idempotency_key: if this exact key was used before, the existing run is returned instead of starting a duplicate. Poll get_run_status or pending_approvals to follow progress."
   input_schema:
     $schema: "https://json-schema.org/draft/2020-12/schema"

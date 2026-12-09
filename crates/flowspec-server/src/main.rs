@@ -54,34 +54,38 @@ async fn main() -> anyhow::Result<()> {
     {
         // Report capabilities, retrying until the platform accepts (it may be
         // down at boot). A 404 means an older platform without the endpoint:
-        // log and stop, files simply stay off on its side.
-        if let Some(files) = &container.config.files {
-            let client = client.clone();
-            let capabilities = files.capabilities();
-            let interval = Duration::from_secs(platform_config.poll_interval_secs);
-            let cap_shutdown = shutdown.child_token();
-            connector_handles.push(tokio::spawn(async move {
-                loop {
-                    match client.put_runtime(&capabilities).await {
-                        Ok(()) => break,
-                        Err(flowspec_server::platform::client::PlatformError::Http {
-                            status: 404,
-                            ..
-                        }) => {
-                            tracing::warn!("platform has no /runtime endpoint; capabilities not reported");
-                            break;
-                        }
-                        Err(e) => {
-                            tracing::warn!(error = %e, "reporting runtime capabilities failed; retrying");
-                        }
+        // log and stop, files and step retry simply stay off on its side.
+        let mut capabilities = container
+            .config
+            .files
+            .as_ref()
+            .map(|files| files.capabilities())
+            .unwrap_or_else(|| serde_json::json!({}));
+        capabilities["retry_step"] = serde_json::Value::Bool(true);
+        let cap_client = client.clone();
+        let interval = Duration::from_secs(platform_config.poll_interval_secs);
+        let cap_shutdown = shutdown.child_token();
+        connector_handles.push(tokio::spawn(async move {
+            loop {
+                match cap_client.put_runtime(&capabilities).await {
+                    Ok(()) => break,
+                    Err(flowspec_server::platform::client::PlatformError::Http {
+                        status: 404,
+                        ..
+                    }) => {
+                        tracing::warn!("platform has no /runtime endpoint; capabilities not reported");
+                        break;
                     }
-                    tokio::select! {
-                        _ = cap_shutdown.cancelled() => break,
-                        _ = tokio::time::sleep(interval) => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "reporting runtime capabilities failed; retrying");
                     }
                 }
-            }));
-        }
+                tokio::select! {
+                    _ = cap_shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(interval) => {}
+                }
+            }
+        }));
 
         let poller_shutdown = shutdown.child_token();
         connector_handles.push(tokio::spawn(poller::run(
