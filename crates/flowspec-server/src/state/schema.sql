@@ -70,6 +70,8 @@ CREATE TABLE IF NOT EXISTS hook_runs (
     failure_detail TEXT NULL,
     started_at INTEGER NOT NULL,
     completed_at INTEGER NULL,
+    -- The step attempt a step-scoped hook ran for.
+    attempt INTEGER NULL,
     FOREIGN KEY (run_id) REFERENCES runs(id)
 );
 

@@ -367,6 +367,51 @@ pub struct StepRunSnapshot {
     pub stream_log_ref: Option<String>,
 }
 
+/// One executed hook, as the spec's `HookRun` (and the platform's
+/// `hook_runs`). Run-level hooks (`before_run`/`after_run`) carry no
+/// `step_id`; step hooks carry the `attempt` they ran for.
+#[derive(Debug, Clone, Serialize)]
+pub struct HookRunSnapshot {
+    pub hook: String,
+    pub phase: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u32>,
+    pub status: String,
+    pub started_at: Timestamp,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub completed_at: Option<Timestamp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_seconds: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args_resolved: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    /// Kind, exit code and the tail of stdout/stderr of a failed hook.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failure_details: Option<JobFailure>,
+}
+
+fn hook_run_snapshot(h: &HookRunRecord) -> HookRunSnapshot {
+    HookRunSnapshot {
+        hook: h.hook.clone(),
+        phase: status_str_hook_phase(h.phase),
+        step_id: h.step_id.clone(),
+        attempt: h.attempt,
+        status: status_str_hook_status(h.status),
+        started_at: h.started_at.into(),
+        completed_at: h.completed_at.map(Timestamp::from),
+        duration_seconds: h
+            .completed_at
+            .and_then(|c| c.duration_since(h.started_at).ok())
+            .map(|d| d.as_secs_f64()),
+        args_resolved: h.args_resolved.clone(),
+        failure_reason: h.failure_reason.clone(),
+        failure_details: h.failure_detail.clone(),
+    }
+}
+
 /// Mirrors the platform's `FlowRunSchema`. `run_id` here is the *platform's*
 /// run id (the `idempotency_key` with its `platform:` prefix stripped), not
 /// flowspec's own `run_<ulid>` -- the platform's push endpoints are keyed by
@@ -385,6 +430,9 @@ pub struct FlowRunSnapshot {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completed_at: Option<Timestamp>,
     pub steps: Vec<StepRunSnapshot>,
+    /// Every hook executed so far, in execution order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hook_runs: Vec<HookRunSnapshot>,
 }
 
 /// Strips the `platform:` prefix flowspec adds to `idempotency_key` for
@@ -450,6 +498,13 @@ pub async fn flow_run_snapshot(
         })
         .collect();
 
+    let hook_runs: Vec<HookRunSnapshot> = store
+        .list_hook_runs(run_id)
+        .await?
+        .iter()
+        .map(hook_run_snapshot)
+        .collect();
+
     let is_terminal = matches!(
         record.phase,
         RunPhase::Completed | RunPhase::Failed | RunPhase::Cancelled
@@ -475,6 +530,7 @@ pub async fn flow_run_snapshot(
         started_at: record.created_at.into(),
         completed_at,
         steps,
+        hook_runs,
     })
 }
 

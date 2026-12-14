@@ -460,7 +460,8 @@ async fn opening_a_pre_migration_database_adds_the_missing_columns() {
             vec![Mutation::RecordHookRun(HookRunRecord {
                 hook: "create-feature".into(),
                 phase: HookPhase::BeforeRun,
-                step_id: None,
+                step_id: Some("plan".into()),
+                attempt: Some(2),
                 status: HookStatus::Failed,
                 started_at: std::time::SystemTime::now(),
                 completed_at: Some(std::time::SystemTime::now()),
@@ -477,6 +478,8 @@ async fn opening_a_pre_migration_database_adds_the_missing_columns() {
     let hooks = store.list_hook_runs(&run_id).await.unwrap();
     assert_eq!(hooks.len(), 1);
     assert_eq!(hooks[0].hook, "create-feature");
+    assert_eq!(hooks[0].step_id.as_deref(), Some("plan"));
+    assert_eq!(hooks[0].attempt, Some(2));
     // Old rows (and this one, since we passed None) read back with no detail.
     assert!(hooks[0].failure_detail.is_none());
 }
