@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS step_runs (
     -- JSON array of StepArtifact: files the step's agent run left on the
     -- devkitd host. Added later; existing databases get it via ensure_column.
     artifacts TEXT NULL,
+    -- JSON AgentSession {id, cli}: the conversation this attempt ran in, so a
+    -- reject re-run can resume it. Existing databases get it via ensure_column.
+    session TEXT NULL,
     approval_status TEXT NULL,
     approval_comment TEXT NULL,
     feedback TEXT NULL,

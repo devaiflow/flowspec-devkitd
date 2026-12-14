@@ -397,6 +397,46 @@ is of the original file, not the gzip body.
 **Not done**: attachments over MCP `start_flow`; validating every hook name against `list_tools` at
 flow load (the port now makes it possible); live run against the real platform.
 
+## Phase 5.8 — a reject re-run resumes its own session
+
+A self-loop reject used to resend the whole task ("original input + Feedback") into whatever
+conversation `session: continue` happened to land on: the newest run of that cli in the scope.
+
+- **Capture:** the post-step `scope-list` call now also yields the run's `session_id` and `cli`,
+  stored per attempt (`step_runs.session`, `Mutation::SetStepSession`) before the step reaches the
+  gate.
+- **Resume:** on a reject re-run whose effective `session` is `continue` and whose cli matches,
+  the scheduler adds `session_id` to the executor args (`resumable_session`). Only then does the
+  engine default the input to the feedback alone (`Event::StepRejected.continues_session`).
+  Otherwise nothing changes. A `session_id` in `reject_with` is left alone.
+- **Needs `files:`.** Without that config there is no listing, hence no id.
+- **Deploy devkitd first.** An older `scope-list` reports no id (old behaviour), but an
+  `agent-flow.json` without `session_id` would silently drop the arg while the input is already
+  feedback only.
+- Direct `agent-run` steps write no run under a scope's `history/`, so they keep the old behaviour.
+
+**Not done:** a live run against real devkitd; `step_started` still carries no `attempt`/`input`.
+
+---
+
+## Phase 5.9 — retries continue with a message; a reject is never silently lost
+
+- **Lost reject (seen live):** the already-resolved `input` went through templating a second time,
+  so feedback containing `{{ }}` failed the dispatch. `submit` only logged it and the poller acked:
+  the step stayed `waiting_approval` while the platform showed a queued attempt forever.
+  `input` is now added after the templating pass; approvals use `try_submit`, and a decision
+  that cannot apply deletes the action with the reason. `approval_resolved` now commits with
+  the decision itself.
+- **Retries** (`retries` and `retry_step`): a failed attempt 1 starts over. From attempt 2 on, the
+  attempt's own session is resumed with the same args and message plus a note. With no recorded
+  session it starts over, with the task plus the latest feedback.
+- A continuing step refuses an empty reject message.
+- The agent now gets `timeout` = the step's, devkitd 120s more, so a timed-out run still prints its
+  run directory. **`agent-run.json` has no `timeout` mapping** (the file is read-only here); add
+  `"timeout": { "flag": "--timeout", "required": false }` if steps use `agent-run` directly.
+
+---
+
 ## Phase 3 — decisions & divergences from `plans/plan3.md`
 
 - **Two-batch activate (not "one apply per decide").** Plan §3.3 said one atomic `apply` batch per

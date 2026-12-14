@@ -400,6 +400,16 @@ async fn handle_approve_reject(
                 .delete_action_with_reason(&action.id, &reason)
                 .await?;
         }
+        // The step is still waiting: drop the action with the reason so the
+        // human can answer again.
+        Err(e @ (ApprovalError::EmptyFeedback | ApprovalError::Dispatch(_))) => {
+            let reason = e.to_string();
+            tracing::warn!(action_id = %action.id, "approve/reject not applied: {reason}");
+            client
+                .delete_action_with_reason(&action.id, &reason)
+                .await?;
+        }
+        Err(ApprovalError::ShuttingDown) => {}
         Err(ApprovalError::Store(e)) => {
             tracing::error!(action_id = %action.id, "store error resolving approval: {e}");
         }

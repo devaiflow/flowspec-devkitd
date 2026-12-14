@@ -83,6 +83,12 @@ does **not** clean them up — inspect `summary.md` / `blog.md` under
 manually (`clean-feature` via devkitd, or the project's own tooling) when
 done with it.
 
+## Resuming a session on reject (Phase 5.8)
+
+`agent-flow` takes `session_id` (with `session: continue`) and `scope-list` reports each run's
+`session_id`; flowspec uses both to resume the rejected attempt's own conversation. Update devkitd
+before flowspec: unmapped args are silently dropped.
+
 ## File attachments and agent outputs (Phase 5.7)
 
 Three more devkitd tools are used when flowspec's `files:` config block is set (all three must be

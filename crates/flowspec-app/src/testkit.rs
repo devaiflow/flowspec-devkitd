@@ -149,6 +149,14 @@ impl InMemoryStateStore {
                 let step = find_step(run, &step_id, attempt)?;
                 step.artifacts = artifacts;
             }
+            Mutation::SetStepSession {
+                step_id,
+                attempt,
+                session,
+            } => {
+                let step = find_step(run, &step_id, attempt)?;
+                step.session = Some(session);
+            }
             Mutation::RecordHookRun(_) => {
                 // Handled in `apply` (needs `&self`, not `&mut RunRecord`) --
                 // this mutation doesn't touch `RunRecord` at all.

@@ -1,11 +1,8 @@
-use crate::ports::{
-    AttachmentRef, Mutation, RunEventRecord, RunEventType, RunId, StateStore, StoreError,
-};
-use crate::scheduler::Scheduler;
+use crate::ports::{AttachmentRef, RunId, StateStore, StoreError};
+use crate::scheduler::{Scheduler, SchedulerError};
 use flowspec_domain::run::types::{Event, StepStatus};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
-use std::time::SystemTime;
 
 #[cfg(feature = "schema")]
 use schemars::JsonSchema;
@@ -24,6 +21,24 @@ pub enum ApprovalError {
     /// untouched and still waiting, so the answer can be sent again.
     #[error("{0}")]
     AttachmentDelivery(String),
+    /// Rejecting would continue the agent's conversation with nothing to say.
+    #[error("feedback is required: the agent continues its session and needs a message")]
+    EmptyFeedback,
+    /// The answer could not be applied. The step is still waiting.
+    #[error("the answer could not be applied: {0}")]
+    Dispatch(String),
+    #[error("runtime is shutting down")]
+    ShuttingDown,
+}
+
+impl From<SchedulerError> for ApprovalError {
+    fn from(e: SchedulerError) -> Self {
+        match e {
+            SchedulerError::Store(e) => Self::Store(e),
+            SchedulerError::Engine(reason) => Self::Dispatch(reason),
+            SchedulerError::ShuttingDown => Self::ShuttingDown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -83,26 +98,15 @@ pub async fn approve_step_with_attachments(
         .deliver_gate_attachments(&run_id, &step_id, &attachments)
         .await
         .map_err(ApprovalError::AttachmentDelivery)?;
-    let _ = store
-        .apply(
-            &run_id,
-            vec![Mutation::AppendEvent(RunEventRecord {
-                event_type: RunEventType::ApprovalResolved,
-                step_id: Some(step_id.clone()),
-                timestamp: SystemTime::now(),
-                payload: serde_json::json!({ "decision": "approved", "comment": req.comment.clone() }),
-            })],
-        )
-        .await;
     scheduler
-        .submit(
+        .try_submit(
             run_id.clone(),
             Event::StepApproved {
                 step_id: step_id.clone(),
                 comment: req.comment,
             },
         )
-        .await;
+        .await?;
     Ok(ApprovalResponse { run_id, step_id })
 }
 
@@ -124,30 +128,26 @@ pub async fn reject_step_with_attachments(
 ) -> Result<ApprovalResponse, ApprovalError> {
     let run_id = req.run_id;
     let step_id = resolve_step_id(store.clone(), &run_id, req.step_id).await?;
+    if req.feedback.trim().is_empty() && scheduler.reject_continues(&run_id, &step_id).await {
+        return Err(ApprovalError::EmptyFeedback);
+    }
     scheduler
         .deliver_gate_attachments(&run_id, &step_id, &attachments)
         .await
         .map_err(ApprovalError::AttachmentDelivery)?;
-    let _ = store
-        .apply(
-            &run_id,
-            vec![Mutation::AppendEvent(RunEventRecord {
-                event_type: RunEventType::ApprovalResolved,
-                step_id: Some(step_id.clone()),
-                timestamp: SystemTime::now(),
-                payload: serde_json::json!({ "decision": "rejected", "feedback": req.feedback.clone() }),
-            })],
-        )
+    let continues_session = scheduler
+        .continues_session(&run_id, &step_id, &req.feedback)
         .await;
     scheduler
-        .submit(
+        .try_submit(
             run_id.clone(),
             Event::StepRejected {
                 step_id: step_id.clone(),
                 feedback: req.feedback,
+                continues_session,
             },
         )
-        .await;
+        .await?;
     Ok(ApprovalResponse { run_id, step_id })
 }
 

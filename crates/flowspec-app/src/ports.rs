@@ -28,6 +28,19 @@ pub struct StepRecord {
     /// listing failed. Set via `Mutation::SetStepArtifacts`.
     #[serde(default)]
     pub artifacts: Vec<StepArtifact>,
+    /// The agent session this attempt ran in, read from its run directory
+    /// after the step ends. `None` when files support is off or the listing
+    /// had none. Set via `Mutation::SetStepSession`.
+    #[serde(default)]
+    pub session: Option<AgentSession>,
+}
+
+/// A coding agent's conversation, as the executor recorded it. An id is only
+/// meaningful to the CLI that created it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentSession {
+    pub id: String,
+    pub cli: String,
 }
 
 impl StepRecord {
@@ -38,6 +51,7 @@ impl StepRecord {
             with_resolved: None,
             failure_detail: None,
             artifacts: Vec::new(),
+            session: None,
         }
     }
 }
@@ -300,6 +314,11 @@ pub enum Mutation {
         step_id: String,
         attempt: u32,
         artifacts: Vec<StepArtifact>,
+    },
+    SetStepSession {
+        step_id: String,
+        attempt: u32,
+        session: AgentSession,
     },
     SetStepTimestamps {
         step_id: String,

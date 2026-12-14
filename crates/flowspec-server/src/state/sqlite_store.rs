@@ -93,6 +93,7 @@ fn apply_schema(conn: &mut Connection) -> Result<(), StoreError> {
     ensure_column(conn, "hook_runs", "failure_detail", "TEXT NULL")?;
     ensure_column(conn, "runs", "attachments", "TEXT NULL")?;
     ensure_column(conn, "step_runs", "artifacts", "TEXT NULL")?;
+    ensure_column(conn, "step_runs", "session", "TEXT NULL")?;
     ensure_column(conn, "runs", "retried_at", "INTEGER NULL")?;
     Ok(())
 }
@@ -457,7 +458,7 @@ fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, Store
     let mut stmt = conn
         .prepare(
             "SELECT step_id, status, attempt, job_id, with_resolved, input_resolved, output, failure_reason,
-                    approval_status, approval_comment, feedback, child_run_id, started_at, completed_at, failure_detail, artifacts
+                    approval_status, approval_comment, feedback, child_run_id, started_at, completed_at, failure_detail, artifacts, session
              FROM step_runs WHERE run_id = ? ORDER BY step_id, attempt",
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -503,6 +504,11 @@ fn load_run_sync(conn: &mut Connection, run_id: &str) -> Result<RunRecord, Store
                     .transpose()
                     .map_err(sqlite_from_store)?
                     .unwrap_or_default(),
+                session: row
+                    .get::<_, Option<String>>(16)?
+                    .map(|s| from_json(&s))
+                    .transpose()
+                    .map_err(sqlite_from_store)?,
             })
         })
         .map_err(|e| StoreError::Backend(e.to_string()))?
@@ -670,6 +676,13 @@ fn apply_mutation(tx: &Transaction, run_id: &str, m: Mutation) -> Result<(), Sto
                 "artifacts",
                 to_json(&artifacts)?,
             )?;
+        }
+        Mutation::SetStepSession {
+            step_id,
+            attempt,
+            session,
+        } => {
+            update_step(tx, run_id, &step_id, attempt, "session", to_json(&session)?)?;
         }
         Mutation::SetStepTimestamps {
             step_id,

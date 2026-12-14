@@ -24,9 +24,11 @@ pub fn decide(
         Event::StepApproved { step_id, comment } => {
             on_step_approved(flow, state, &step_id, comment)
         }
-        Event::StepRejected { step_id, feedback } => {
-            on_step_rejected(flow, state, &step_id, feedback)
-        }
+        Event::StepRejected {
+            step_id,
+            feedback,
+            continues_session,
+        } => on_step_rejected(flow, state, &step_id, feedback, continues_session),
         Event::SubflowFinished {
             step_id,
             phase,
@@ -55,10 +57,16 @@ fn resolve_reject_input(
     step: &Step,
     ctx: &TemplateContext,
     feedback: &str,
+    continues_session: bool,
 ) -> Result<String, EngineError> {
     if let Some(template) = &step.reject_input {
         return crate::template::resolve(template, ctx, &step.id)
             .map_err(|_| EngineError::UnknownStep(step.id.clone()));
+    }
+    // The resumed conversation already holds the task: send only the reply.
+    // An empty reply would be an empty prompt, so it takes the full default.
+    if continues_session && !feedback.trim().is_empty() {
+        return Ok(feedback.to_string());
     }
     let original = resolve_input(step, ctx)?;
     Ok(format!("{original}\n\nFeedback: {feedback}"))
@@ -112,6 +120,7 @@ fn activate_targets(
                     attempt,
                     input,
                     reject_rerun: false,
+                    retry: false,
                 }]));
             }
         }
@@ -301,8 +310,10 @@ fn on_step_failed(
                     step_id: step_id.to_string(),
                     attempt: attempt + 1,
                     input,
-                    // A failed job has no conversation worth resuming.
+                    // What a retry resumes depends on earlier attempts, which only
+                    // the app layer has: it reads `retry`.
                     reject_rerun: false,
+                    retry: true,
                 }]));
             }
         }
@@ -381,6 +392,7 @@ fn on_step_rejected(
     state: &RunState,
     step_id: &str,
     feedback: String,
+    continues_session: bool,
 ) -> Result<Vec<Command>, EngineError> {
     let step = flow
         .step(step_id)
@@ -402,7 +414,7 @@ fn on_step_rejected(
 
     if dag::is_self_reject_loop(step) {
         let attempt = state.step(step_id).map(|s| s.attempt + 1).unwrap_or(1);
-        let input = resolve_reject_input(step, &ctx, &feedback)?;
+        let input = resolve_reject_input(step, &ctx, &feedback, continues_session)?;
         match step.kind() {
             Some(StepWith::Subflow { .. }) => {
                 commands.push(Command::StartChildRun {
@@ -415,6 +427,7 @@ fn on_step_rejected(
                     attempt,
                     input,
                     reject_rerun: true,
+                    retry: false,
                 }]));
             }
         }
@@ -502,6 +515,7 @@ fn on_retry_requested(state: &RunState, step_id: &str) -> Result<Vec<Command>, E
             attempt: s.attempt + 1,
             input: s.input_resolved.clone().unwrap_or_default(),
             reject_rerun: false,
+            retry: true,
         })
         .collect();
     Ok(vec![Command::ActivateSteps(activations)])

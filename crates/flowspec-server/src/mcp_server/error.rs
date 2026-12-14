@@ -124,6 +124,12 @@ impl From<ApprovalError> for ToolFailure {
             ApprovalError::AttachmentDelivery(reason) => {
                 ToolFailure::new(ErrorKind::Internal, reason)
             }
+            e @ ApprovalError::EmptyFeedback => {
+                ToolFailure::new(ErrorKind::ValidationFailed, e.to_string())
+            }
+            e @ (ApprovalError::Dispatch(_) | ApprovalError::ShuttingDown) => {
+                ToolFailure::new(ErrorKind::Internal, e.to_string())
+            }
             ApprovalError::NotWaiting(step_id) => ToolFailure::new(
                 ErrorKind::NotApprovable,
                 format!(

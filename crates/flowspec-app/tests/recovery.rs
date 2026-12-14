@@ -80,6 +80,7 @@ fn running_step_without_job_id_fails_as_interrupted() {
         with_resolved: None,
         failure_detail: None,
         artifacts: Vec::new(),
+        session: None,
     };
 
     let run = run_with_steps("run_1", vec![rec]);
@@ -106,6 +107,7 @@ fn waiting_approval_is_left_alone() {
         with_resolved: None,
         failure_detail: None,
         artifacts: Vec::new(),
+        session: None,
     };
 
     let run = run_with_steps("run_1", vec![rec]);
@@ -132,6 +134,7 @@ fn waiting_on_subflow_rechecks_child() {
         with_resolved: None,
         failure_detail: None,
         artifacts: Vec::new(),
+        session: None,
     };
 
     let run = run_with_steps("run_1", vec![rec]);
@@ -158,6 +161,7 @@ fn terminal_steps_produce_no_actions() {
         with_resolved: None,
         failure_detail: None,
         artifacts: Vec::new(),
+        session: None,
     };
 
     let run = run_with_steps("run_1", vec![rec]);
@@ -196,6 +200,7 @@ fn only_latest_attempt_is_considered() {
                 with_resolved: None,
                 failure_detail: None,
                 artifacts: Vec::new(),
+                session: None,
             },
             StepRecord {
                 run: latest,
@@ -203,6 +208,7 @@ fn only_latest_attempt_is_considered() {
                 with_resolved: None,
                 failure_detail: None,
                 artifacts: Vec::new(),
+                session: None,
             },
         ],
     );

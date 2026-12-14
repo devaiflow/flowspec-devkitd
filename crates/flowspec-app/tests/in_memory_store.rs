@@ -87,6 +87,7 @@ async fn apply_mutations_then_reload_is_equal() {
         with_resolved: Some(json!({"cli": "claude-code"})),
         failure_detail: None,
         artifacts: Vec::new(),
+        session: None,
     };
 
     store
@@ -119,6 +120,7 @@ async fn apply_batch_is_atomic() {
         with_resolved: None,
         failure_detail: None,
         artifacts: Vec::new(),
+        session: None,
     };
 
     let err = store

@@ -190,6 +190,8 @@ The shell of a step — `id`, `type`, control fields, routing — is universal. 
 
 **`retries`** — Number of automatic re-executions when the step ends `failed` (never `failed_rejected`, never `cancelled`). Retries are exhausted *before* `on_failure` routing applies; each retry increments `attempt` and re-evaluates the original `input`. Default: 0.
 
+A runtime that can resume the failed attempt's **own** agent session MAY, from the second attempt on, continue it with that attempt's input plus a note that this is a new attempt, instead of re-evaluating `input`. The same applies to a human-requested retry.
+
 Richer retry policies (retry only on specific error kinds, backoff) are deliberately deferred to a future spec version.
 
 ---
@@ -425,6 +427,8 @@ The `step_id` field is required when more than one step in the run is currently 
     <original input>
 
     Feedback: <feedback>
+
+A runtime that resumes the rejected attempt's **own** agent session for the re-run (not merely the latest one it can find) SHOULD instead default to the feedback alone, since that conversation already holds the task. An empty feedback takes the default above. A declared `reject_input` always wins.
 
 This keeps the strict templating rule exception-free: `input` never references feedback (attempt 1 would fail), `reject_input` always can. Whether the re-run continues the previous agent session or starts fresh is a runtime/CLI concern, expressed through CLI-specific `with` fields (e.g. `resume: true`) — the spec only defines what the re-run receives as input. When `on_reject` routes to a *different* step, that step's own `input` may reference `{{ steps.<id>.feedback }}` legally (the rejection already happened before it activates); `reject_input` is meaningless there and MUST be rejected at flow-load time.
 
