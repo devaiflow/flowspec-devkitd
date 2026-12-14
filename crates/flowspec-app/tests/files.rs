@@ -765,3 +765,296 @@ async fn an_upload_failure_carries_the_tool_error() {
         other => panic!("expected Upload, got {other:?}"),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Reject re-run: resume the rejected attempt's own agent session.
+// ---------------------------------------------------------------------------
+
+/// Runs `human-loop.yaml` to its gate with a listing that reports `session`
+/// for the plan run, rejects with `feedback`, and returns the args the second
+/// plan attempt was dispatched with.
+async fn reject_rerun_args(session: Value, feedback: &str, reject_with: &[(&str, &str)]) -> Value {
+    let mut listing = scope_listing();
+    if let Some(fields) = session.as_object() {
+        for (k, v) in fields {
+            listing["runs"][0][k] = v.clone();
+        }
+    }
+    let mut scripts = artifact_scripts();
+    scripts.insert("scope-list".to_string(), Script::Succeed(listing));
+    let harness = Harness::new(scripts, Some(FakeFileUrls::new()));
+
+    let mut flow = load_fixture("human-loop.yaml");
+    if !reject_with.is_empty() {
+        let plan = flow.steps.iter_mut().find(|s| s.id == "plan").unwrap();
+        plan.reject_with = Some(
+            reject_with
+                .iter()
+                .map(|(k, v)| (k.to_string(), json!(v)))
+                .collect(),
+        );
+    }
+    let run_id = start_flow_with_definition(
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        flow,
+        StartFlowRequestBase {
+            inputs: json!({ "message": "add a cache", "adhoc": "demo" }),
+            trigger: Value::Null,
+            idempotency_key: None,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .run_id;
+    harness.wait_waiting(&run_id).await;
+
+    approvals::reject_step(
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        RejectRequest {
+            run_id: run_id.clone(),
+            step_id: None,
+            feedback: feedback.into(),
+        },
+    )
+    .await
+    .unwrap();
+    harness.wait_waiting(&run_id).await;
+
+    let invocations = harness.devkitd.invocations().await;
+    invocations
+        .iter()
+        .find(|(_, args, _)| args["step"] == "plan" && args["attempt"] == "2")
+        .expect("the plan step was dispatched again")
+        .1
+        .clone()
+}
+
+fn own_session() -> Value {
+    json!({ "session_id": "ses-plan", "cli": "claude-code" })
+}
+
+#[tokio::test]
+async fn a_reject_rerun_resumes_its_own_session_and_sends_only_the_feedback() {
+    let args = reject_rerun_args(own_session(), "use Postgres", &[]).await;
+    assert_eq!(args["session"], "continue");
+    assert_eq!(args["session_id"], "ses-plan");
+    assert_eq!(args["input"], "use Postgres");
+}
+
+#[tokio::test]
+async fn a_reject_rerun_without_a_resumable_session_resends_the_task() {
+    let full = "add a cache\n\nFeedback: use Postgres";
+    let cases: [(Value, &[(&str, &str)]); 4] = [
+        // The listing recorded no session.
+        (json!({ "cli": "claude-code" }), &[]),
+        // The session belongs to another cli than the re-run uses.
+        (json!({ "session_id": "ses-plan", "cli": "opencode" }), &[]),
+        (own_session(), &[("cli", "opencode")]),
+        (own_session(), &[("session", "fresh")]),
+    ];
+    for (session, reject_with) in cases {
+        let args = reject_rerun_args(session.clone(), "use Postgres", reject_with).await;
+        assert_eq!(args["input"], full, "{session} {reject_with:?}");
+        assert!(
+            args.get("session_id").is_none(),
+            "{session} {reject_with:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_session_id_in_reject_with_is_left_alone() {
+    let args = reject_rerun_args(own_session(), "retry", &[("session_id", "mine")]).await;
+    assert_eq!(args["session_id"], "mine");
+    assert_eq!(args["input"], "add a cache\n\nFeedback: retry");
+}
+
+#[tokio::test]
+async fn braces_in_the_feedback_reach_the_agent_verbatim() {
+    let feedback = "drop {{ steps.<id>.feedback }} and {{ inputs.nope }}";
+    let args = reject_rerun_args(own_session(), feedback, &[]).await;
+    assert_eq!(args["input"], feedback);
+    let args = reject_rerun_args(json!({}), feedback, &[]).await;
+    assert_eq!(
+        args["input"],
+        format!("add a cache\n\nFeedback: {feedback}")
+    );
+}
+
+/// `human-loop.yaml` where successive plan jobs behave as `plan` says.
+async fn start_plan(plan: Vec<Script>, edit: impl FnOnce(&mut FlowDefinition)) -> (Harness, RunId) {
+    let mut listing = scope_listing();
+    listing["runs"][0]["session_id"] = json!("ses-plan");
+    listing["runs"][0]["cli"] = json!("claude-code");
+    let mut scripts = artifact_scripts();
+    scripts.insert("plan".to_string(), Script::Sequence(plan));
+    scripts.insert("scope-list".to_string(), Script::Succeed(listing));
+    let harness = Harness::new(scripts, Some(FakeFileUrls::new()));
+    let mut flow = load_fixture("human-loop.yaml");
+    edit(&mut flow);
+    let run_id = start_flow_with_definition(
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        flow,
+        StartFlowRequestBase {
+            inputs: json!({ "message": "add a cache", "adhoc": "demo" }),
+            trigger: Value::Null,
+            idempotency_key: None,
+            attachments: Vec::new(),
+        },
+    )
+    .await
+    .unwrap()
+    .run_id;
+    (harness, run_id)
+}
+
+fn done() -> Script {
+    Script::Succeed(run_dir_stdout(PLAN_DIR))
+}
+
+/// A failed agent-flow run: it still prints its run directory.
+fn broke() -> Script {
+    Script::Fail(DevkitdError::ToolError {
+        stdout: format!("/shared/runs/adhoc/demo/history/{PLAN_DIR}\n"),
+        stderr: "boom".into(),
+        exit_code: 1,
+    })
+}
+
+async fn reject(harness: &Harness, run_id: &RunId, feedback: &str) -> Result<(), ApprovalError> {
+    approvals::reject_step(
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        RejectRequest {
+            run_id: run_id.clone(),
+            step_id: None,
+            feedback: feedback.into(),
+        },
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn retry(harness: &Harness, run_id: &RunId) {
+    assert_eq!(harness.wait_not_running(run_id).await, RunPhase::Failed);
+    harness
+        .scheduler
+        .retry_step(run_id.clone(), None, None)
+        .await
+        .unwrap();
+}
+
+/// The args the plan step's `attempt` was dispatched with.
+async fn plan_args(harness: &Harness, attempt: &str) -> Value {
+    let invocations = harness.devkitd.invocations().await;
+    invocations
+        .iter()
+        .find(|(_, args, _)| args["step"] == "plan" && args["attempt"] == attempt)
+        .unwrap_or_else(|| panic!("attempt {attempt} was not dispatched"))
+        .1
+        .clone()
+}
+
+const NOTE: &str = "Note: this is a new attempt because";
+
+#[tokio::test]
+async fn retrying_a_failed_first_attempt_starts_over() {
+    let (harness, run_id) = start_plan(vec![broke(), done()], |_| {}).await;
+    retry(&harness, &run_id).await;
+    harness.wait_waiting(&run_id).await;
+
+    let args = plan_args(&harness, "2").await;
+    assert_eq!(args["input"], "add a cache");
+    assert!(args.get("session_id").is_none());
+}
+
+#[tokio::test]
+async fn retrying_a_later_attempt_resumes_it_with_its_message_and_one_note() {
+    let (harness, run_id) = start_plan(vec![done(), broke(), broke(), done()], |_| {}).await;
+    harness.wait_waiting(&run_id).await;
+    reject(&harness, &run_id, "use Postgres").await.unwrap();
+    retry(&harness, &run_id).await;
+    retry(&harness, &run_id).await;
+    harness.wait_waiting(&run_id).await;
+
+    for attempt in ["3", "4"] {
+        let args = plan_args(&harness, attempt).await;
+        let input = args["input"].as_str().unwrap();
+        assert!(
+            input.starts_with(&format!("use Postgres\n\n{NOTE}")),
+            "{input}"
+        );
+        assert_eq!(input.matches(NOTE).count(), 1);
+        assert_eq!(args["session"], "continue");
+        assert_eq!(args["session_id"], "ses-plan");
+    }
+}
+
+#[tokio::test]
+async fn an_automatic_retry_of_a_later_attempt_resumes_it_too() {
+    let (harness, run_id) = start_plan(vec![done(), broke(), done()], |flow| {
+        flow.steps[0].retries = 2;
+    })
+    .await;
+    harness.wait_waiting(&run_id).await;
+    reject(&harness, &run_id, "use Postgres").await.unwrap();
+    harness.wait_waiting(&run_id).await;
+
+    let args = plan_args(&harness, "3").await;
+    assert!(args["input"].as_str().unwrap().contains(NOTE));
+    assert_eq!(args["session_id"], "ses-plan");
+}
+
+#[tokio::test]
+async fn a_retry_with_no_session_restarts_with_the_task_and_the_feedback() {
+    let killed = Script::Fail(DevkitdError::Timeout);
+    let (harness, run_id) = start_plan(vec![done(), killed, done()], |_| {}).await;
+    harness.wait_waiting(&run_id).await;
+    reject(&harness, &run_id, "use Postgres").await.unwrap();
+    retry(&harness, &run_id).await;
+    harness.wait_waiting(&run_id).await;
+
+    let args = plan_args(&harness, "3").await;
+    assert_eq!(args["input"], "add a cache\n\nFeedback: use Postgres");
+    assert!(args.get("session_id").is_none());
+}
+
+#[tokio::test]
+async fn an_empty_reject_of_a_continuing_step_is_refused() {
+    let (harness, run_id) = start_plan(vec![done()], |_| {}).await;
+    harness.wait_waiting(&run_id).await;
+
+    let err = reject(&harness, &run_id, "  ").await.unwrap_err();
+    assert!(matches!(err, ApprovalError::EmptyFeedback), "{err}");
+    harness.wait_waiting(&run_id).await;
+}
+
+#[tokio::test]
+async fn an_answer_that_cannot_be_applied_is_reported_and_leaves_the_step_waiting() {
+    let (harness, run_id) = start_plan(vec![done()], |flow| {
+        let mut broken = flow.steps[0].clone();
+        broken.reject_input = Some("{{ steps.nope.output }}".into());
+        flow.steps[0] = broken;
+    })
+    .await;
+    harness.wait_waiting(&run_id).await;
+
+    let err = reject(&harness, &run_id, "again").await.unwrap_err();
+    assert!(matches!(err, ApprovalError::Dispatch(_)), "{err}");
+    let record = harness.store.load_run(&run_id).await.unwrap();
+    assert_eq!(
+        record.latest_steps()[0].run.status,
+        StepStatus::WaitingApproval
+    );
+    // Nothing claims the answer was taken.
+    let events = harness.store.unpushed_events(100).await.unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|(_, e)| { e.event_type == flowspec_app::ports::RunEventType::ApprovalResolved })
+    );
+}

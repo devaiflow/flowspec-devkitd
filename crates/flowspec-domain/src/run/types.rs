@@ -138,6 +138,9 @@ pub enum Event {
     StepRejected {
         step_id: String,
         feedback: String,
+        /// The caller will resume the rejected attempt's *own* agent session
+        /// on a self-loop re-run, so the agent already has the task.
+        continues_session: bool,
     },
     SubflowFinished {
         step_id: String,
@@ -164,6 +167,9 @@ pub struct StepActivation {
     /// the activation has already been dispatched, so that state reads stale at
     /// the only moment it would matter.
     pub reject_rerun: bool,
+    /// This activation re-runs an attempt that did not finish (the step's
+    /// `retries`, or a human's `retry_step`).
+    pub retry: bool,
 }
 
 #[derive(Debug, Clone)]

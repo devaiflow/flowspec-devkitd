@@ -1,10 +1,11 @@
 use crate::ports::{
-    AttachmentRef, Devkitd, FileUrls, FilesSettings, HookPhase as PortHookPhase, HookRunRecord,
-    HookStatus, JobHandle, LivenessSink, Mutation, RunEventRecord, RunEventType, RunId, RunRecord,
-    SchedulerConfig, StartRequest, StateStore, StepRecord, StoreError,
+    AgentSession, AttachmentRef, Devkitd, FileUrls, FilesSettings, HookPhase as PortHookPhase,
+    HookRunRecord, HookStatus, JobHandle, LivenessSink, Mutation, RunEventRecord, RunEventType,
+    RunId, RunRecord, SchedulerConfig, StartRequest, StateStore, StepRecord, StoreError,
 };
 use crate::recovery::{RecoveryAction, RecoveryReason, recovery_plan};
 use crate::wire::JobFailure;
+use flowspec_domain::flow::dag::is_self_reject_loop;
 use flowspec_domain::flow::schema::parse_duration;
 use flowspec_domain::flow::types::{FlowDefinition, HookCall, Step, StepWith};
 use flowspec_domain::run::types::{
@@ -66,6 +67,8 @@ pub enum SchedulerError {
     Store(#[from] crate::ports::StoreError),
     #[error("engine error: {0}")]
     Engine(String),
+    #[error("runtime is shutting down")]
+    ShuttingDown,
 }
 
 impl Scheduler {
@@ -100,22 +103,26 @@ impl Scheduler {
     /// through a per-run mutex; spawned step/hook tasks never hold that mutex
     /// while waiting on devkitd.
     pub async fn submit(&self, run_id: RunId, event: Event) {
+        if let Err(e) = self.try_submit(run_id.clone(), event).await
+            && !matches!(e, SchedulerError::ShuttingDown)
+        {
+            tracing::error!(run_id = %run_id, "error processing event: {e}");
+        }
+    }
+
+    /// Like `submit`, for a caller that has to know the event did not apply.
+    pub async fn try_submit(&self, run_id: RunId, event: Event) -> Result<(), SchedulerError> {
         if self.shutdown.is_cancelled() {
-            return;
+            return Err(SchedulerError::ShuttingDown);
         }
         let lock = self.run_lock(&run_id);
         let guard = lock.lock().await;
-        let follow_ons = match self.run_locked_event(run_id.clone(), event).await {
-            Ok(events) => events,
-            Err(e) => {
-                tracing::error!(run_id = %run_id, "error processing event: {e}");
-                return;
-            }
-        };
+        let follow_ons = self.run_locked_event(run_id.clone(), event).await?;
         drop(guard);
         for follow_on in follow_ons {
             Box::pin(self.submit(run_id.clone(), follow_on)).await;
         }
+        Ok(())
     }
 
     /// Run a failed step of a failed run again, with the run's stored flow and
@@ -421,6 +428,7 @@ impl Scheduler {
                         with_resolved: None,
                         failure_detail: None,
                         artifacts: Vec::new(),
+                        session: None,
                     }));
                     mutations.push(event_mutation(
                         RunEventType::StepWaitingOnSubflow,
@@ -496,6 +504,13 @@ impl Scheduler {
                         }
                     }
                     self.add_event_data(event, &step_id, attempt, &mut mutations);
+                    if let Some(payload) = approval_resolved_payload(event, &step_id) {
+                        mutations.push(event_mutation(
+                            RunEventType::ApprovalResolved,
+                            Some(step_id.clone()),
+                            payload,
+                        ));
+                    }
                     match status {
                         StepStatus::WaitingApproval => {
                             mutations.push(event_mutation(
@@ -575,14 +590,23 @@ impl Scheduler {
         let mut step_records = Vec::new();
         let mut tasks = Vec::new();
 
-        for activation in activations {
+        for mut activation in activations {
             let step = record.definition.step(&activation.step_id).ok_or_else(|| {
                 SchedulerError::Engine(format!("unknown step {}", activation.step_id))
             })?;
             let state = record.run_state();
             let ctx =
                 flowspec_domain::template::build_context(&record.definition, &state, Value::Null);
-            let (with_resolved, tool, timeout_seconds) = build_step_request(
+            let resumed = activation
+                .retry
+                .then(|| resumed_retry(record, &activation))
+                .flatten();
+            if let Some((_, input)) = &resumed {
+                activation.input = input.clone();
+            } else if activation.retry {
+                activation.input = restart_input(record, step, &ctx, &activation)?;
+            }
+            let (mut with_resolved, tool, timeout_seconds) = build_step_request(
                 step,
                 &ctx,
                 &record.definition,
@@ -590,6 +614,23 @@ impl Scheduler {
                 &self.config,
                 activation.reject_rerun,
             )?;
+            // Name the session to resume. Persisted with the args, so a
+            // re-attach after a restart reports the same one.
+            if activation.reject_rerun
+                && let Some(id) = resumable_session(
+                    record,
+                    step,
+                    &ctx,
+                    &self.config,
+                    activation.attempt.saturating_sub(1),
+                )
+                && let Value::Object(ref mut map) = with_resolved
+            {
+                map.insert("session_id".to_string(), Value::String(id));
+            }
+            if let Some((args, _)) = resumed {
+                with_resolved = args;
+            }
 
             let mut args = with_resolved.clone();
             if let Value::Object(ref mut map) = args {
@@ -630,6 +671,7 @@ impl Scheduler {
                 with_resolved: Some(with_resolved),
                 failure_detail: None,
                 artifacts: Vec::new(),
+                session: None,
             });
             tasks.push((
                 activation,
@@ -702,6 +744,7 @@ impl Scheduler {
             Event::StepRejected {
                 step_id: ev_step,
                 feedback,
+                ..
             } if ev_step == step_id => {
                 mutations.push(Mutation::SetApproval {
                     step_id: step_id.into(),
@@ -718,6 +761,53 @@ impl Scheduler {
     // ------------------------------------------------------------------
     // step execution
     // ------------------------------------------------------------------
+
+    /// Whether rejecting `step_id` with `feedback` will resume the waiting
+    /// attempt's own session -- decides what the engine sends as input.
+    pub(crate) async fn continues_session(
+        &self,
+        run_id: &RunId,
+        step_id: &str,
+        feedback: &str,
+    ) -> bool {
+        let Ok(record) = self.store.load_run(run_id).await else {
+            return false;
+        };
+        let Some(step) = record.definition.step(step_id) else {
+            return false;
+        };
+        let mut state = record.run_state();
+        let mut attempt = 0;
+        if let Some(current) = state.step_mut(step_id) {
+            attempt = current.attempt;
+            // So a `reject_with` template can read it, as at dispatch.
+            current.feedback = Some(feedback.to_string());
+        }
+        let ctx = flowspec_domain::template::build_context(&record.definition, &state, Value::Null);
+        resumable_session(&record, step, &ctx, &self.config, attempt).is_some()
+    }
+
+    /// Whether rejecting `step_id` re-runs it in a continued conversation,
+    /// resumable by id or not. Such a re-run needs a message to send.
+    pub(crate) async fn reject_continues(&self, run_id: &RunId, step_id: &str) -> bool {
+        let Ok(record) = self.store.load_run(run_id).await else {
+            return false;
+        };
+        let Some(step) = record.definition.step(step_id) else {
+            return false;
+        };
+        if !is_self_reject_loop(step) {
+            return false;
+        }
+        let mut state = record.run_state();
+        if let Some(current) = state.step_mut(step_id) {
+            current.feedback = Some(String::new());
+        }
+        let ctx = flowspec_domain::template::build_context(&record.definition, &state, Value::Null);
+        build_step_request(step, &ctx, &record.definition, "", &self.config, true).is_ok_and(
+            |(args, _, _)| args.get("session").and_then(Value::as_str) == Some("continue"),
+        )
+    }
 
     fn spawn_step_task(&self, run_id: RunId, activation: StepActivation, request: StartRequest) {
         let scheduler = self.clone();
@@ -1198,19 +1288,19 @@ impl Scheduler {
                 return;
             }
         };
-        let artifacts = parse_scope_listing(&listing, &run_name);
-        if let Err(e) = self
-            .store
-            .apply(
-                run_id,
-                vec![Mutation::SetStepArtifacts {
-                    step_id: step_id.to_string(),
-                    attempt,
-                    artifacts,
-                }],
-            )
-            .await
-        {
+        let mut mutations = vec![Mutation::SetStepArtifacts {
+            step_id: step_id.to_string(),
+            attempt,
+            artifacts: parse_scope_listing(&listing, &run_name),
+        }];
+        if let Some(session) = parse_run_session(&listing, &run_name) {
+            mutations.push(Mutation::SetStepSession {
+                step_id: step_id.to_string(),
+                attempt,
+                session,
+            });
+        }
+        if let Err(e) = self.store.apply(run_id, mutations).await {
             tracing::warn!(run_id = %run_id, step_id, "could not store step artifacts: {e}");
         }
     }
@@ -1694,19 +1784,35 @@ fn run_dir_name(stdout: &str) -> Option<String> {
     valid.then(|| name.to_string())
 }
 
+fn listed_run<'a>(listing: &'a Value, run_name: &str) -> Option<&'a Value> {
+    listing
+        .get("runs")
+        .and_then(|r| r.as_array())?
+        .iter()
+        .find(|r| r.get("id").and_then(|i| i.as_str()) == Some(run_name))
+}
+
+/// The session `scope-list` reports for a run, if it recorded one.
+fn parse_run_session(listing: &Value, run_name: &str) -> Option<AgentSession> {
+    let run = listed_run(listing, run_name)?;
+    let field = |key: &str| {
+        run.get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    };
+    Some(AgentSession {
+        id: field("session_id")?,
+        cli: field("cli")?,
+    })
+}
+
 /// Turn `scope-list`'s JSON into artifacts for run `run_name`: the run's
 /// top-level files are `log`s, everything under its `output/` is `output`.
 /// Paths in the listing are already relative to the feature scope. A shape
 /// that does not match yields an empty list rather than an error.
 fn parse_scope_listing(listing: &Value, run_name: &str) -> Vec<crate::wire::StepArtifact> {
-    let Some(run) = listing
-        .get("runs")
-        .and_then(|r| r.as_array())
-        .and_then(|runs| {
-            runs.iter()
-                .find(|r| r.get("id").and_then(|i| i.as_str()) == Some(run_name))
-        })
-    else {
+    let Some(run) = listed_run(listing, run_name) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -1739,6 +1845,27 @@ fn step_artifacts_json(record: &RunRecord, step_id: &str, attempt: u32) -> Value
         .map(|s| s.artifacts.clone())
         .unwrap_or_default();
     serde_json::to_value(artifacts).unwrap_or(Value::Array(Vec::new()))
+}
+
+/// The `approval_resolved` payload, when `event` is a human's answer for
+/// `step_id`.
+fn approval_resolved_payload(event: &Event, step_id: &str) -> Option<Value> {
+    match event {
+        Event::StepApproved {
+            step_id: ev_step,
+            comment,
+        } if ev_step == step_id => {
+            Some(serde_json::json!({ "decision": "approved", "comment": comment }))
+        }
+        Event::StepRejected {
+            step_id: ev_step,
+            feedback,
+            ..
+        } if ev_step == step_id => {
+            Some(serde_json::json!({ "decision": "rejected", "feedback": feedback }))
+        }
+        _ => None,
+    }
 }
 
 fn step_completed_output(event: &Event, step_id: &str) -> Option<Value> {
@@ -1861,6 +1988,101 @@ fn hook_phase_key(phase: &HookPhase) -> String {
     }
 }
 
+/// The session id a reject re-run of `step` may resume: the one the rejected
+/// `attempt` ran in, provided the re-run continues a conversation on the same
+/// cli. A `session_id` the flow sets in `reject_with` is the author's choice
+/// and is left alone.
+fn resumable_session(
+    record: &RunRecord,
+    step: &Step,
+    ctx: &flowspec_domain::template::TemplateContext,
+    config: &SchedulerConfig,
+    attempt: u32,
+) -> Option<String> {
+    if step
+        .reject_with
+        .as_ref()
+        .is_some_and(|w| w.contains_key("session_id"))
+    {
+        return None;
+    }
+    let session = record
+        .steps
+        .iter()
+        .find(|s| s.run.step_id == step.id && s.run.attempt == attempt)?
+        .session
+        .as_ref()?;
+    let (args, _, _) = build_step_request(step, ctx, &record.definition, "", config, true).ok()?;
+    let arg = |key: &str| args.get(key).and_then(Value::as_str);
+    (arg("session") == Some("continue") && arg("cli") == Some(session.cli.as_str()))
+        .then(|| session.id.clone())
+}
+
+/// How much longer devkitd waits than the timeout the agent itself is given.
+const AGENT_STOP_GRACE_SECS: u64 = 120;
+
+/// Appended to the input of a retry that resumes the failed attempt's session.
+const RETRY_NOTE: &str = "Note: this is a new attempt because the previous one hit a problem \
+    in the session. Part of the work may already be done, so check the current state before \
+    continuing.";
+
+fn with_retry_note(input: &str) -> String {
+    let base = without_retry_note(input);
+    format!("{base}\n\n{RETRY_NOTE}")
+}
+
+fn without_retry_note(input: &str) -> &str {
+    input
+        .strip_suffix(RETRY_NOTE)
+        .map(str::trim_end)
+        .unwrap_or(input)
+}
+
+/// A retry of attempt 2 or later continues that attempt's own conversation:
+/// the same executor args and message, plus a note. Attempt 1 starts over, and
+/// so does an attempt that recorded no session.
+fn resumed_retry(record: &RunRecord, activation: &StepActivation) -> Option<(Value, String)> {
+    let failed = activation.attempt.checked_sub(1).filter(|a| *a >= 2)?;
+    let previous = record
+        .steps
+        .iter()
+        .find(|s| s.run.step_id == activation.step_id && s.run.attempt == failed)?;
+    let session = previous.session.as_ref()?;
+    let mut args = previous.with_resolved.clone()?;
+    if args.get("cli").and_then(Value::as_str) != Some(session.cli.as_str()) {
+        return None;
+    }
+    let input = with_retry_note(previous.run.input_resolved.as_deref()?);
+    let map = args.as_object_mut()?;
+    map.insert("session".into(), Value::String("continue".into()));
+    map.insert("session_id".into(), Value::String(session.id.clone()));
+    map.insert("input".into(), Value::String(input.clone()));
+    Some((args, input))
+}
+
+/// The task for a retry that starts over. A new conversation has to be told
+/// what a reviewer already asked for.
+fn restart_input(
+    record: &RunRecord,
+    step: &Step,
+    ctx: &flowspec_domain::template::TemplateContext,
+    activation: &StepActivation,
+) -> Result<String, SchedulerError> {
+    let feedback = record
+        .steps
+        .iter()
+        .filter(|s| s.run.step_id == activation.step_id)
+        .filter_map(|s| Some((s.run.attempt, s.run.feedback.as_deref()?)))
+        .max_by_key(|(attempt, _)| *attempt)
+        .map(|(_, feedback)| feedback);
+    let (Some(feedback), Some(StepWith::Cli { with })) = (feedback, step.kind()) else {
+        return Ok(without_retry_note(&activation.input).to_string());
+    };
+    let task = flowspec_domain::template::resolve(&with.input, ctx, &step.id)
+        .map_err(|e| SchedulerError::Engine(e.to_string()))?;
+    Ok(format!("{task}\n\nFeedback: {feedback}"))
+}
+
 /// `defaults` keys that, like `model`, only apply to the defaults' own stack.
 const MODEL_SPECIFIC_KEYS: &[&str] = &["effort", "variant"];
 
@@ -1881,7 +2103,6 @@ fn build_step_request(
             if let Some(role) = &with.role {
                 obj.insert("role".to_string(), Value::String(role.clone()));
             }
-            obj.insert("input".to_string(), Value::String(input.to_string()));
             if let Some(output) = &with.output {
                 obj.insert("output".to_string(), Value::String(output.clone()));
             }
@@ -1938,6 +2159,12 @@ fn build_step_request(
             let mut resolved =
                 flowspec_domain::template::resolve_value(&Value::Object(obj), ctx, &step.id)
                     .map_err(|e| SchedulerError::Engine(e.to_string()))?;
+            // Added after the templating pass: it is already resolved, and
+            // carries text (reviewer feedback, step outputs) that may contain
+            // braces of its own.
+            if let Some(args) = resolved.as_object_mut() {
+                args.insert("input".to_string(), Value::String(input.to_string()));
+            }
             // "No model" means no key at all, so the CLI picks its own default.
             // Checked after resolution so a templated model is covered too.
             if let Some(args) = resolved.as_object_mut() {
@@ -1952,8 +2179,19 @@ fn build_step_request(
                 .timeout
                 .as_ref()
                 .and_then(|s| parse_duration(s))
-                .or(Some(config.default_step_timeout_secs));
-            Ok((resolved, config.executor_cli_tool.clone(), timeout_seconds))
+                .unwrap_or(config.default_step_timeout_secs);
+            // The agent gets the step's timeout and devkitd a little longer, so
+            // the agent stops itself first: a devkitd kill returns no stdout,
+            // which loses the run directory and with it the session to resume.
+            if let Some(args) = resolved.as_object_mut() {
+                args.entry("timeout")
+                    .or_insert_with(|| Value::String(format!("{timeout_seconds}s")));
+            }
+            Ok((
+                resolved,
+                config.executor_cli_tool.clone(),
+                Some(timeout_seconds.saturating_add(AGENT_STOP_GRACE_SECS)),
+            ))
         }
         _ => Err(SchedulerError::Engine(format!(
             "step {} is not executable",
@@ -2131,5 +2369,34 @@ mod defaults_inheritance_tests {
         assert_eq!(args_of(&flow, "plan")["model"], "opus");
         assert_eq!(args_of(&flow, "spec")["model"], "sonnet");
         assert_eq!(args_of(&flow, "verify")["model"], "sonnet");
+    }
+}
+
+#[cfg(test)]
+mod agent_timeout_tests {
+    use super::*;
+    use flowspec_domain::flow::types::FlowFile;
+
+    #[test]
+    fn the_agent_is_told_to_stop_before_devkitd_would_kill_it() {
+        let file: FlowFile = serde_json::from_value(serde_json::json!({ "flow": {
+            "name": "t", "version": "1.0.0",
+            "steps": [{ "id": "s", "type": "cli", "timeout": "10m",
+                        "with": { "cli": "claude", "input": "go" } }]
+        }}))
+        .unwrap();
+        let flow = file.into_definitions().remove(0);
+        let ctx = flowspec_domain::template::build_context(&flow, &Default::default(), Value::Null);
+        let (args, _, timeout) = build_step_request(
+            &flow.steps[0],
+            &ctx,
+            &flow,
+            "go",
+            &SchedulerConfig::default(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(args["timeout"], "600s");
+        assert_eq!(timeout, Some(720));
     }
 }

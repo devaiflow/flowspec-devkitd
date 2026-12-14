@@ -1,5 +1,6 @@
 use flowspec_app::ports::{
-    HookPhase, HookRunRecord, HookStatus, Mutation, NewRun, RunFilter, StateStore, StepRecord,
+    AgentSession, HookPhase, HookRunRecord, HookStatus, Mutation, NewRun, RunFilter, StateStore,
+    StepRecord,
 };
 use flowspec_app::recovery::{RecoveryAction, RecoveryReason, recovery_plan};
 use flowspec_domain::flow::types::{FlowDefinition, FlowFile};
@@ -52,6 +53,7 @@ fn running_step(step_id: &str, attempt: u32, job_id: Option<&str>) -> StepRecord
         with_resolved: Some(json!({"cli": "claude-code"})),
         failure_detail: None,
         artifacts: Vec::new(),
+        session: None,
     }
 }
 
@@ -534,4 +536,41 @@ async fn attachments_round_trip_and_are_added_once_per_id() {
 
     let loaded = store.load_run(&run_id).await.unwrap();
     assert_eq!(loaded.attachments, vec![launch, gate]);
+}
+
+#[tokio::test]
+async fn a_step_session_survives_a_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("flowspec.db");
+    let session = AgentSession {
+        id: "ses-1".into(),
+        cli: "claude".into(),
+    };
+
+    let run_id = {
+        let store = SqliteStore::open(&db_path).unwrap();
+        let run_id = store
+            .create_run(new_run_for(&load_flow("human-loop.yaml"), None))
+            .await
+            .unwrap();
+        store
+            .apply(
+                &run_id,
+                vec![
+                    Mutation::InsertStepRun(running_step("plan", 1, None)),
+                    Mutation::SetStepSession {
+                        step_id: "plan".into(),
+                        attempt: 1,
+                        session: session.clone(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        run_id
+    };
+
+    let store = SqliteStore::open(&db_path).unwrap();
+    let record = store.load_run(&run_id).await.unwrap();
+    assert_eq!(record.steps[0].session, Some(session));
 }

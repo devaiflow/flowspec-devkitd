@@ -270,6 +270,7 @@ fn approval_routes_on_approve_and_rejection_self_loops_with_feedback() {
         Event::StepRejected {
             step_id: "plan".into(),
             feedback: "missing edge case".into(),
+            continues_session: false,
         },
         now(),
     )
@@ -389,4 +390,34 @@ fn phase_and_active_steps_are_derived_consistently() {
     mark(&mut state, "a", StepStatus::Completed);
     assert_eq!(derive::phase(&state), RunPhase::Completed);
     assert!(derive::active_steps(&state).is_empty());
+}
+
+#[test]
+fn reject_self_loop_sends_only_the_feedback_when_the_session_continues() {
+    let flow = load_flow("human-loop.yaml");
+    let mut state = RunState::default();
+    state.inputs = serde_json::json!({ "message": "add feature" });
+    mark(&mut state, "plan", StepStatus::WaitingApproval);
+    state.step_mut("plan").unwrap().attempt = 1;
+
+    for (feedback, expected) in [
+        ("use Postgres", "use Postgres"),
+        ("  ", "add feature\n\nFeedback:   "),
+    ] {
+        let commands = decide(
+            &flow,
+            &state,
+            Event::StepRejected {
+                step_id: "plan".into(),
+                feedback: feedback.into(),
+                continues_session: true,
+            },
+            now(),
+        )
+        .unwrap();
+        let Some(Command::ActivateSteps(activations)) = commands.last() else {
+            panic!("expected a self-loop reactivation, got {commands:?}");
+        };
+        assert_eq!(activations[0].input, expected);
+    }
 }

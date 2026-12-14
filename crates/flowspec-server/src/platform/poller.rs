@@ -6,16 +6,18 @@
 //! reference implementation). Never DELETE an action already acked.
 
 use super::client::{Action, PlatformClient};
-use flowspec_app::ports::{AttachmentRef, StateStore};
+use flowspec_app::ports::{AttachmentRef, RunRecord, StateStore};
 use flowspec_app::scheduler::{RetryError, Scheduler};
 use flowspec_app::use_cases::approvals::{self, ApprovalError, ApproveRequest, RejectRequest};
 use flowspec_app::use_cases::cancel_run::{self, CancelRunRequest};
 use flowspec_app::use_cases::files::{self, FetchFileRequest};
+use flowspec_app::use_cases::queries::flow_run_snapshot;
 use flowspec_app::use_cases::start_flow::{
     StartFlowError, StartFlowRequestBase, start_flow_with_definition,
 };
 use flowspec_domain::flow::types::{FlowDefinition, FlowFile};
 use flowspec_domain::flow::validate;
+use flowspec_domain::run::types::StepStatus;
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -43,6 +45,10 @@ struct ApproveRejectPayload {
     step_id: Option<String>,
     comment: Option<String>,
     feedback: Option<String>,
+    /// The attempt the human answered. An answer sent again (the platform's
+    /// "Check" on a queued attempt) is applied only while that attempt is
+    /// still the one waiting.
+    attempt: Option<u32>,
     /// Files attached to the answer; delivered before the decision applies.
     #[serde(default)]
     attachments: Vec<AttachmentRef>,
@@ -345,6 +351,23 @@ async fn handle_approve_reject(
     let payload: ApproveRejectPayload =
         serde_json::from_value(action.payload.clone()).unwrap_or_default();
 
+    if let (Some(step_id), Some(attempt)) = (&payload.step_id, payload.attempt)
+        && let Ok(record) = store.load_run(&run_id).await
+        && let Some((n, status)) = latest_attempt(&record, step_id)
+        && (n > attempt || (n == attempt && status.is_terminal()))
+    {
+        let reason = format!(
+            "Already answered: {step_id} attempt {n} is {}",
+            status_text(status)
+        );
+        tracing::info!(action_id = %action.id, "approve/reject is stale: {reason}");
+        client
+            .delete_action_with_reason(&action.id, &reason)
+            .await?;
+        resync_state(client, store, &run_id, &action.run_id).await;
+        return Ok(());
+    }
+
     let outcome = if is_approve {
         approvals::approve_step_with_attachments(
             store.clone(),
@@ -400,6 +423,16 @@ async fn handle_approve_reject(
                 .delete_action_with_reason(&action.id, &reason)
                 .await?;
         }
+        // The step is still waiting: drop the action with the reason so the
+        // human can answer again.
+        Err(e @ (ApprovalError::EmptyFeedback | ApprovalError::Dispatch(_))) => {
+            let reason = e.to_string();
+            tracing::warn!(action_id = %action.id, "approve/reject not applied: {reason}");
+            client
+                .delete_action_with_reason(&action.id, &reason)
+                .await?;
+        }
+        Err(ApprovalError::ShuttingDown) => {}
         Err(ApprovalError::Store(e)) => {
             tracing::error!(action_id = %action.id, "store error resolving approval: {e}");
         }
@@ -433,6 +466,23 @@ async fn handle_retry_step(
             return Ok(());
         }
     };
+    // A retry that already happened: say what became of it, rather than a
+    // silent ack, so the platform's "Check" has an answer to show.
+    if let Ok(record) = store.load_run(&run_id).await
+        && let Some((n, status)) = latest_attempt(&record, &payload.step_id)
+        && n > payload.attempt
+    {
+        let reason = format!(
+            "Already retried: {} attempt {n} is {}",
+            payload.step_id,
+            status_text(status)
+        );
+        client
+            .delete_action_with_reason(&action.id, &reason)
+            .await?;
+        resync_state(client, store, &run_id, &action.run_id).await;
+        return Ok(());
+    }
     match scheduler
         .retry_step(run_id, Some(payload.step_id), Some(payload.attempt))
         .await
@@ -475,4 +525,41 @@ async fn handle_cancel(
     .await;
     client.ack_action(&action.id, None).await?;
     Ok(())
+}
+
+/// Pushes the run's current state to the platform. A stale request means the
+/// platform still shows the step where it was (that is why the user checked),
+/// so tell it where the step is. Best effort: the pump pushes on the next event.
+async fn resync_state(
+    client: &PlatformClient,
+    store: &Arc<dyn StateStore>,
+    run_id: &flowspec_app::ports::RunId,
+    platform_run_id: &str,
+) {
+    match flow_run_snapshot(store.clone(), run_id).await {
+        Ok(snapshot) => {
+            if let Err(e) = client.push_state(platform_run_id, &snapshot).await {
+                tracing::warn!(%platform_run_id, "state resync failed: {e}");
+            }
+        }
+        Err(e) => tracing::warn!(%platform_run_id, "state resync: snapshot failed: {e}"),
+    }
+}
+
+/// The latest attempt of `step_id` and its status.
+fn latest_attempt(record: &RunRecord, step_id: &str) -> Option<(u32, StepStatus)> {
+    record
+        .steps
+        .iter()
+        .filter(|s| s.run.step_id == step_id)
+        .max_by_key(|s| s.run.attempt)
+        .map(|s| (s.run.attempt, s.run.status))
+}
+
+/// `waiting_approval` -> "waiting approval".
+fn status_text(status: StepStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.replace('_', " ")))
+        .unwrap_or_default()
 }
