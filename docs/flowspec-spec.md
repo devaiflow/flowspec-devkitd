@@ -137,7 +137,7 @@ Every flow has three required top-level fields and a handful of optional ones.
 
 **`outputs`** (optional) — Declared outputs the flow exposes to its caller. Evaluated at flow completion. Only meaningful when the flow is invoked as a sub-flow; ignored when triggered as a top-level run. See "Sub-Flows" below.
 
-**`defaults`** (optional) — Flow-level defaults for fields inside `with`, currently `cli`, `provider`, `model`. Step-level fields override these. Useful when most steps in a flow target the same execution stack.
+**`defaults`** (optional) — Flow-level defaults for fields inside `with`, currently `cli`, `provider`, `model`, plus `fallbacks` (ordered fallback entries). Step-level fields override these (see Resolution order below). Useful when most steps in a flow target the same execution stack, or the whole flow should run on one profile's entry list.
 
 **`timeout`** (optional) — Maximum wall-clock duration for the entire run (e.g. `"2h"`, `"45m"`). If exceeded, all active steps are cancelled and the run terminates as `failed` with `failure_reason: "run_timeout"`. If omitted, the run has no deadline — it can wait on approvals indefinitely.
 
@@ -188,7 +188,7 @@ type StepType = "cli" | "subflow";
 
 The shell of a step — `id`, `type`, control fields, routing — is universal. What changes between step types is `with`.
 
-**`retries`** — Number of automatic re-executions when the step ends `failed` (never `failed_rejected`, never `cancelled`). Retries are exhausted *before* `on_failure` routing applies; each retry increments `attempt` and re-evaluates the original `input`. Default: 0.
+**`retries`** — Number of automatic re-executions when the step ends `failed` (never `failed_rejected`, never `cancelled`). Retries are exhausted *before* `on_failure` routing applies; each retry is a new `attempt` and re-evaluates the original `input`. Default: 0.
 
 A runtime that can resume the failed attempt's **own** agent session MAY, from the second attempt on, continue it with that attempt's input plus a note that this is a new attempt, instead of re-evaluating `input`. The same applies to a human-requested retry.
 
@@ -201,11 +201,22 @@ Richer retry policies (retry only on specific error kinds, backoff) are delibera
 A `cli` step invokes a CLI binary that the runtime knows how to spawn. This is the workhorse step type for LLM agents (`claude-code`, `gemini-cli`) but is not limited to them — a runtime MAY register any executable as a CLI.
 
 ```typescript
+interface FallbackEntry {
+  cli: string;                  // Required. The fallback CLI the runtime invokes.
+  provider?: string;            // Optional. Depends on the CLI.
+  model?: string;               // Optional. Absent means the CLI's default.
+}
+
 interface CliWith {
-  cli?: string;                 // Required unless defaults.cli is set.
+  cli?: string;                 // Optional: inherited from `defaults`, or supplied via
+                                // `model_profile` by template tools. A step must resolve one.
   role?: string;                // Optional. Hub-resolved role identifier.
   input: string;                // Required. Template-resolved task input.
   output?: string;              // Optional. Reference name or path for the result.
+
+  // Fallback entries, tried in order when the primary entry is unavailable.
+  // The primary entry is `cli`/`provider`/`model` beside this field.
+  fallbacks?: FallbackEntry[];
 
   // CLI-specific fields. Validated by the runtime, not by the spec.
   // Common examples for LLM CLIs:
@@ -215,7 +226,7 @@ interface CliWith {
 }
 ```
 
-**`cli`** — The CLI binary the runtime invokes. Examples: `claude-code`, `gemini-cli`, `aider`, `local-llama-cli`. The flow declares which tool runs the step; the runtime resolves the `cli` string to an actual binary and command shape. A runtime MUST document which CLIs it supports.
+**`cli`** — The CLI binary the runtime invokes. Examples: `claude`, `opencode`, `agy`, `pi`, `aider`, `local-llama-cli`. The flow declares which tool runs the step; the runtime resolves the `cli` string to an actual binary and command shape. A runtime MUST document which CLIs it supports.
 
 **`role`** — A role identifier from agent-context-hub. When this step starts, the runtime configures the CLI's environment so that `agent-context-hub` is registered as one of its MCP servers, and instructs the agent's first action to be `hub.bootstrap(role=<role>, task=<input>)`. The hub resolution happens *inside* the CLI's session — the runtime does not call the hub directly. Steps MAY omit `role` for CLIs that work from raw prompts only.
 
@@ -230,11 +241,13 @@ interface CliWith {
 **CLI-specific fields.** Beyond the four universal fields above, `with` may contain any fields the chosen CLI requires. For LLM agent CLIs the common ones are `provider` and `model`:
 
 - **`provider`** — The backend the CLI authenticates against. The same CLI can target multiple providers — Claude Code can talk to `anthropic`, `bedrock`, or `vertex`. Gemini CLI can target `vertex` or `ai-studio`. The provider determines which credentials, base URL, and quota the runtime applies. Credentials never appear in the flow file; the runtime maps `provider` strings to its own secret store.
-- **`model`** — The model identifier passed to the CLI. Format is provider-specific (`claude-opus-4-5`, `gemini-2.5-pro`, `llama-3.1-70b-instruct`). The runtime MUST NOT silently substitute a different model — if the requested model is unavailable, the step fails with a clear error.
+- **`model`** — The model identifier passed to the CLI. Format is provider-specific (`claude-opus-4-5`, `gemini-2.5-pro`, `llama-3.1-70b-instruct`). The runtime MUST NOT silently substitute a different model — it may substitute only a fallback the flow declares in `fallbacks`, and it MUST record each substitution (agent API: `entry` / `skipped_entries`).
+
+**`fallbacks`** — An ordered list of `FallbackEntry`s (`{cli, provider?, model?}`). `cli`/`provider`/`model` beside it are the primary entry. When the primary entry is unavailable for an *availability* reason (quota or rate limit exhausted, model unknown or retired, CLI not authenticated, provider unreachable), the runtime moves to the next entry; the skipped entry and its reason are recorded, and this does not count against the step's `retries`. A failure of the task itself (the agent reports failure, a timeout, a human rejection) is the step's result and triggers no fallback. A runtime that does not support fallbacks runs only the primary entry — platforms strip `fallbacks` for such runtimes.
 
 A non-LLM CLI registered by a runtime might require entirely different fields (e.g., a `shell` CLI taking `cmd` and `cwd`). The spec does not constrain this; the runtime validates.
 
-**Resolution order for `with` fields.** Step-level → flow-level `defaults` → runtime default. A runtime MAY refuse to load a flow whose steps don't fully resolve all fields the chosen CLI requires.
+**Resolution order for `with` fields.** Step-level → flow-level `defaults` → runtime default. `cli` and `provider` are each taken from `defaults` when the step leaves them out; `model` follows the rule below; a step's own `fallbacks` list replaces `defaults`' as a whole (the two lists are never merged). A step MAY omit `cli` entirely when `defaults` supplies it. A runtime MAY refuse to load a flow whose steps don't fully resolve all fields the chosen CLI requires.
 
 **Model-specific fields.** `model` (and `effort` / `variant`) is inherited from `defaults` only when the step's effective `cli` and `provider` match those in `defaults` (one that `defaults` leaves unset matches anything). Otherwise, and when the value is empty or `default`, the runtime passes no model and the CLI uses its own. A step's own `model` always wins. A step MAY omit `cli` only if `defaults.cli` is set.
 
@@ -377,7 +390,8 @@ When `build` succeeds, all three named steps activate at the same time. A single
 - A step without `human_loop` MUST NOT have `on_approve` or `on_reject`.
 - A step with `human_loop: true` MAY also have `on_failure`: if the step fails before reaching the approval gate, `on_failure` applies; if it succeeds and reaches approval, `on_approve`/`on_reject` apply.
 - If a step is the target of routing from more than one source, it MUST declare `needs:` listing those sources. Implicit joins are not allowed.
-- The set of routing edges across all steps MUST form a directed acyclic graph. Cycles are detected at flow-load time. (Self-loops via `on_reject: <same step>` are the one allowed exception, since rejection re-runs the same step with feedback.)
+- The `on_success`, `on_approve` and `on_reject` edges MUST form a directed acyclic graph, except one allowed self-loop: a step's `on_reject` MAY target the step itself (rejection re-runs it with feedback). Cycles are detected at flow-load time. `on_failure` edges are recovery paths and MAY loop back to an earlier step, including the step itself.
+- A step `id` MUST match `[a-z0-9_-]+`.
 
 ---
 
@@ -560,9 +574,9 @@ Convenient when a project has many small flows that share context. Runtimes MUST
 
 Runtimes MUST perform the following checks at flow-load time and refuse to load any flow that fails them:
 
-1. **Step ids unique** within the flow.
+1. **Step ids** are unique within the flow and match `[a-z0-9_-]+`.
 2. **Routing targets exist** — every `on_*` and `needs:` value either references a defined step id or is the literal `"done"`.
-3. **DAG is acyclic** — except for the `on_reject: <self>` self-loop allowance.
+3. **DAG is acyclic** over `on_success`, `on_approve` and `on_reject`, except a step's own `on_reject: <self>` loop; `on_failure` may loop back.
 4. **Multi-target requires `needs:`** — if step X is the target of routing from more than one source, X must declare `needs:` listing those sources.
 5. **`needs:` matches sources** — every step in `X.needs` must route to X via some `on_*` field.
 6. **Type/with consistency** — `with` schema matches `type`. For `cli`, the universal fields (`cli`, `input`) are present. For `subflow`, `flow` is present.
@@ -689,6 +703,10 @@ type EventType =
   | "run_failed"
   | "run_cancelled";
 ```
+
+**Attempts.** A step's `attempt` is its activation number within the run: 1 on the first start, plus 1 on every later start for any reason, never reused.
+
+Two payloads name it: `step_started` carries `{ attempt, input, session }`, where `input` is the resolved input of that attempt and `session` is `"new"` or `"continued"` (a sub-flow step sends `{ attempt }`), and `approval_resolved` carries `{ attempt, decision }`.
 
 The `sequence` field gives total ordering for replay. With parallelism, events from different steps interleave; clients demultiplex on `step_id`. A client reconnecting after a network hiccup can request replay starting from `sequence: N+1`.
 
@@ -868,6 +886,7 @@ interface HookRun {
   hook: string;
   phase: HookPhase;
   step_id?: string;                // Present for step-scoped hooks
+  attempt?: number;                // Step-scoped hooks: the step attempt they ran for
 
   status: HookStatus;
   started_at: string;
@@ -955,6 +974,8 @@ A flow MAY declare `flowspec_version: "0.3"` at the top level. If omitted, runti
 
 1. **Protocol bindings** — Part 2 opens with a conformance definition: HTTP+SSE is the *reference* binding; an MCP binding is equally conformant. (The HTTP binding materializes when the Platform — its natural client — exists; the current MVP runtime exposes MCP only.)
 2. **`artifacts[]` on StepRun** — new optional field `artifacts?: { uri, kind: "file" | "commit" }[]`; `output_ref` and `stream_log_ref` redefined as optional URI pointers that typically reference `artifacts[]` entries.
+3. **Event naming** — Human Loops prose now says `step_waiting_approval` (the `EventType` name); `step_waiting_subflow` renamed to `step_waiting_on_subflow` to match the `waiting_on_subflow` step status.
+4. **Sub-flow depth** — runtimes MAY enforce a maximum sub-flow depth as defense-in-depth.
 
 ## Amendments Proposed (2026-11) — attachments
 
@@ -963,5 +984,3 @@ Direction, not final spec text:
 1. **Attachments on trigger and on human-gate answers** — a run request may carry `attachments: [{ id, name, mime, size, sha256, description? }]` next to its inputs, and an approve/reject answer may carry them too. The flow YAML does not change.
 2. **Delivery guarantee** — a runtime that supports attachments delivers launch attachments after the flow's `before_run` hooks and before the first step, and gate attachments after the answer is validated and before it takes effect. A delivery failure fails the run (launch) or leaves the step waiting (gate). How files become available to steps is up to the runtime.
 3. **Runtime-reported step files** — `StepRun.artifacts` entries may carry `role` (`output` | `log`), `size` and `mtime`; a runtime that can serve a listed file on request does so by an opaque reference, never by content in events.
-3. **Event naming** — Human Loops prose now says `step_waiting_approval` (the `EventType` name); `step_waiting_subflow` renamed to `step_waiting_on_subflow` to match the `waiting_on_subflow` step status.
-4. **Sub-flow depth** — runtimes MAY enforce a maximum sub-flow depth as defense-in-depth.
