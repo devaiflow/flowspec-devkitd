@@ -426,7 +426,8 @@ conversation `session: continue` happened to land on: the newest run of that cli
   The poller applies it while that attempt is still the waiting one; if a later attempt exists, or that
   attempt finished, it deletes the action with a reason (`Already answered: spec attempt 2 is running`).
   A re-sent `retry_step` whose retry already happened is deleted the same way (`Already retried: …`)
-  instead of a silent ack. Without `attempt` nothing changes.
+  instead of a silent ack. Without `attempt` nothing changes. When it removes a request as stale it also
+  pushes the run's current state, so a platform that missed the newer attempt catches up.
 
 ---
 

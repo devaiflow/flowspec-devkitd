@@ -11,6 +11,7 @@ use flowspec_app::scheduler::{RetryError, Scheduler};
 use flowspec_app::use_cases::approvals::{self, ApprovalError, ApproveRequest, RejectRequest};
 use flowspec_app::use_cases::cancel_run::{self, CancelRunRequest};
 use flowspec_app::use_cases::files::{self, FetchFileRequest};
+use flowspec_app::use_cases::queries::flow_run_snapshot;
 use flowspec_app::use_cases::start_flow::{
     StartFlowError, StartFlowRequestBase, start_flow_with_definition,
 };
@@ -363,6 +364,7 @@ async fn handle_approve_reject(
         client
             .delete_action_with_reason(&action.id, &reason)
             .await?;
+        resync_state(client, store, &run_id, &action.run_id).await;
         return Ok(());
     }
 
@@ -478,6 +480,7 @@ async fn handle_retry_step(
         client
             .delete_action_with_reason(&action.id, &reason)
             .await?;
+        resync_state(client, store, &run_id, &action.run_id).await;
         return Ok(());
     }
     match scheduler
@@ -522,6 +525,25 @@ async fn handle_cancel(
     .await;
     client.ack_action(&action.id, None).await?;
     Ok(())
+}
+
+/// Pushes the run's current state to the platform. A stale request means the
+/// platform still shows the step where it was (that is why the user checked),
+/// so tell it where the step is. Best effort: the pump pushes on the next event.
+async fn resync_state(
+    client: &PlatformClient,
+    store: &Arc<dyn StateStore>,
+    run_id: &flowspec_app::ports::RunId,
+    platform_run_id: &str,
+) {
+    match flow_run_snapshot(store.clone(), run_id).await {
+        Ok(snapshot) => {
+            if let Err(e) = client.push_state(platform_run_id, &snapshot).await {
+                tracing::warn!(%platform_run_id, "state resync failed: {e}");
+            }
+        }
+        Err(e) => tracing::warn!(%platform_run_id, "state resync: snapshot failed: {e}"),
+    }
 }
 
 /// The latest attempt of `step_id` and its status.

@@ -1077,6 +1077,20 @@ async fn an_answer_sent_again_applies_once_and_then_says_where_the_step_is() {
     );
     let record = harness.store.load_run(&run_id).await.unwrap();
     assert!(!record.steps.iter().any(|s| s.run.attempt == 3));
+    // The platform is told where the run is: it may have missed it (no pump runs here).
+    let state = stub
+        .state_for("run_hl")
+        .expect("state pushed with the stale removal");
+    assert_eq!(
+        state["steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["step_id"] == "plan")
+            .map(|s| s["attempt"].clone())
+            .last(),
+        Some(json!(2))
+    );
 
     // Without `attempt` (an older platform) it still applies to the waiting one.
     stub.push_action("act_old", "run_hl", "approve", json!({ "step_id": "plan" }));
