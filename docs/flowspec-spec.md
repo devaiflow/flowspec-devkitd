@@ -414,7 +414,7 @@ What the runtime does when a human-loop step finishes its work:
 **How approval arrives.** The runtime MUST accept at least:
 
 - `POST /runs/{run_id}/approve` with optional `step_id` and `comment`.
-- `POST /runs/{run_id}/reject` with optional `step_id` and `feedback`.
+- `POST /runs/{run_id}/reject` with optional `step_id` and `feedback` (a runtime MAY require non-empty `feedback`, see Re-run input).
 
 The `step_id` field is required when more than one step in the run is currently `waiting_approval` — possible under parallelism.
 
@@ -428,7 +428,7 @@ The `step_id` field is required when more than one step in the run is currently 
 
     Feedback: <feedback>
 
-A runtime that resumes the rejected attempt's **own** agent session for the re-run (not merely the latest one it can find) SHOULD instead default to the feedback alone, since that conversation already holds the task. An empty feedback takes the default above. A declared `reject_input` always wins.
+A runtime that resumes the rejected attempt's **own** agent session for the re-run (not merely the latest one it can find) SHOULD instead default to the feedback alone, since that conversation already holds the task. An empty feedback takes the default above, except that a runtime MAY refuse a reject with empty feedback when the re-run would continue a session (there would be nothing to send); the runtime then leaves the step waiting and says why. A declared `reject_input` always wins.
 
 This keeps the strict templating rule exception-free: `input` never references feedback (attempt 1 would fail), `reject_input` always can. Whether the re-run continues the previous agent session or starts fresh is a runtime/CLI concern, expressed through CLI-specific `with` fields (e.g. `resume: true`) — the spec only defines what the re-run receives as input. When `on_reject` routes to a *different* step, that step's own `input` may reference `{{ steps.<id>.feedback }}` legally (the rejection already happened before it activates); `reject_input` is meaningless there and MUST be rejected at flow-load time.
 
