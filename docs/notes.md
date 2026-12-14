@@ -431,6 +431,26 @@ conversation `session: continue` happened to land on: the newest run of that cli
 
 ---
 
+## Phase 5.11 — every hook's execution reaches the platform
+
+Hooks were recorded in `hook_runs` and readable through `get_run_status`, but never pushed: the
+state snapshot had no `hook_runs`, so the platform's run page had nothing to show for them.
+
+- `FlowRunSnapshot.hook_runs` carries every hook that ran, in execution order, as the spec's
+  `HookRun`: `hook`, `phase`, `step_id`/`attempt` (step hooks), `status`, `started_at`,
+  `completed_at`, `duration_seconds`, `args_resolved`, `failure_reason` and `failure_details`
+  (`kind`, `exit_code`, stdout/stderr, already truncated). It rides on the state push the pump
+  already makes with each event batch, so a hook shows up when the next event is pushed: before_run
+  hooks with the first step, after_run hooks together with `run_completed` (the run is only marked
+  terminal after them).
+- `hook_runs.attempt` (new nullable column, added by `ensure_column`) is the step's latest attempt
+  when the hook ran. Older rows read back without it.
+- Order and failure: the hooks of one phase run one after another in the flow's order; a failed
+  `after_run` hook never stops the next one (it is audit-only), a failed `before_run` hook aborts
+  the run unless `always_continue`.
+- Not done: a hook still running is not shown (the spec has no running status for a hook and there
+  are no hook events); it appears once it has finished.
+
 ## Phase 5.9 — retries continue with a message; a reject is never silently lost
 
 - **Lost reject (seen live):** the already-resolved `input` went through templating a second time,

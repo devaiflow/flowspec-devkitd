@@ -91,6 +91,7 @@ fn apply_schema(conn: &mut Connection) -> Result<(), StoreError> {
     // where `apply_schema` above already created the column.
     ensure_column(conn, "step_runs", "failure_detail", "TEXT NULL")?;
     ensure_column(conn, "hook_runs", "failure_detail", "TEXT NULL")?;
+    ensure_column(conn, "hook_runs", "attempt", "INTEGER NULL")?;
     ensure_column(conn, "runs", "attachments", "TEXT NULL")?;
     ensure_column(conn, "step_runs", "artifacts", "TEXT NULL")?;
     ensure_column(conn, "step_runs", "session", "TEXT NULL")?;
@@ -368,7 +369,7 @@ fn list_hook_runs_sync(
     let mut stmt = conn
         .prepare(
             "SELECT hook, phase, step_id, status, job_id, args_resolved, output_ref, failure_reason,
-                    failure_detail, started_at, completed_at
+                    failure_detail, started_at, completed_at, attempt
              FROM hook_runs WHERE run_id = ? ORDER BY started_at, id",
         )
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -394,6 +395,7 @@ fn list_hook_runs_sync(
                     .map_err(sqlite_from_store)?,
                 started_at: from_epoch(row.get(9)?),
                 completed_at: row.get::<_, Option<i64>>(10)?.map(from_epoch),
+                attempt: row.get::<_, Option<u32>>(11)?,
             })
         })
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -737,8 +739,8 @@ fn apply_mutation(tx: &Transaction, run_id: &str, m: Mutation) -> Result<(), Sto
         }
         Mutation::RecordHookRun(hook) => {
             tx.execute(
-                "INSERT INTO hook_runs (run_id, hook, phase, step_id, status, job_id, args_resolved, output_ref, failure_reason, failure_detail, started_at, completed_at)
-                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO hook_runs (run_id, hook, phase, step_id, status, job_id, args_resolved, output_ref, failure_reason, failure_detail, started_at, completed_at, attempt)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     run_id,
                     &hook.hook,
@@ -752,6 +754,7 @@ fn apply_mutation(tx: &Transaction, run_id: &str, m: Mutation) -> Result<(), Sto
                     hook.failure_detail.as_ref().map(to_json).transpose()?.as_ref(),
                     to_epoch(hook.started_at),
                     hook.completed_at.map(to_epoch),
+                    hook.attempt,
                 ),
             )
             .map_err(|e| StoreError::Backend(e.to_string()))?;

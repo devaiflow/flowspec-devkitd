@@ -1128,6 +1128,12 @@ impl Scheduler {
             }
             _ => None,
         };
+        let record = store
+            .load_run(&run_id)
+            .await
+            .map_err(|_| crate::ports::DevkitdError::Interrupted)?;
+        let state = record.run_state();
+        let attempt = step_id.as_deref().and_then(|s| record.latest_attempt(s));
         // Every exit from here on -- however early -- funnels through this
         // one closure so a hook that fails before `devkitd.start` (a bad
         // template, an unreachable devkitd) still gets a `hook_runs` row.
@@ -1142,6 +1148,7 @@ impl Scheduler {
                 hook: hook.hook.clone(),
                 phase: map_hook_phase(&phase),
                 step_id: step_id.clone(),
+                attempt,
                 status: HookStatus::Failed,
                 started_at,
                 completed_at: Some(SystemTime::now()),
@@ -1153,11 +1160,6 @@ impl Scheduler {
             })
         };
 
-        let record = store
-            .load_run(&run_id)
-            .await
-            .map_err(|_| crate::ports::DevkitdError::Interrupted)?;
-        let state = record.run_state();
         let ctx = flowspec_domain::template::build_context(&record.definition, &state, Value::Null);
         let args_value = Value::Object(
             hook.args
@@ -1212,6 +1214,7 @@ impl Scheduler {
             hook: hook.hook.clone(),
             phase: map_hook_phase(&phase),
             step_id,
+            attempt,
             status,
             started_at,
             completed_at: Some(completed_at),
@@ -1453,6 +1456,10 @@ impl Scheduler {
                 hook: tool.clone(),
                 phase,
                 step_id: att.step_id.clone(),
+                attempt: att
+                    .step_id
+                    .as_deref()
+                    .and_then(|s| record.latest_attempt(s)),
                 status,
                 started_at,
                 completed_at: Some(SystemTime::now()),

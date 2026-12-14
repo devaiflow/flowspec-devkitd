@@ -292,3 +292,80 @@ async fn flow_run_snapshot_tracks_approve_and_reject_self_loop() {
     assert_eq!(implement.status, "completed");
     assert!(!implement.human_loop);
 }
+
+/// The snapshot carries every hook that ran, run-level and step-level, with the
+/// attempt a step hook belongs to and, for a failed one, what it printed.
+#[tokio::test]
+async fn flow_run_snapshot_carries_the_hooks_that_ran() {
+    let flows = vec![load_fixture("hooks.yaml")];
+    let scripts: HashMap<String, Script> = [
+        ("audit".into(), Script::Succeed(Value::Null)),
+        ("build".into(), Script::Succeed(Value::Null)),
+        ("validate".into(), Script::Succeed(Value::Null)),
+        ("post-build".into(), Script::Succeed(Value::Null)),
+        ("notify-success".into(), Script::Succeed(Value::Null)),
+        (
+            "notify-always".into(),
+            Script::Fail(flowspec_app::ports::DevkitdError::ToolError {
+                stdout: "removing volumes".into(),
+                stderr: "docker: permission denied".into(),
+                exit_code: 3,
+            }),
+        ),
+    ]
+    .into();
+    let harness = Harness::new(flows, scripts);
+    let run_id = harness
+        .start(
+            "hooks",
+            serde_json::json!({ "message": "ship it" }),
+            Some("platform:run_hooks1".into()),
+        )
+        .await;
+    let status = harness.wait_terminal(&run_id, Duration::from_secs(3)).await;
+    assert_eq!(status.phase, "completed");
+
+    let snap = queries::flow_run_snapshot(harness.store.clone(), &run_id)
+        .await
+        .unwrap();
+    let ran: Vec<(&str, &str, Option<&str>, Option<u32>, &str)> = snap
+        .hook_runs
+        .iter()
+        .map(|h| {
+            (
+                h.hook.as_str(),
+                h.phase.as_str(),
+                h.step_id.as_deref(),
+                h.attempt,
+                h.status.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        ran,
+        [
+            ("audit", "before_run", None, None, "completed"),
+            (
+                "post-build",
+                "after_step",
+                Some("build"),
+                Some(1),
+                "completed"
+            ),
+            ("notify-success", "after_run", None, None, "completed"),
+            ("notify-always", "after_run", None, None, "failed"),
+        ],
+        "in execution order; a failed after_run hook does not stop the others"
+    );
+    let failed = snap.hook_runs.last().unwrap();
+    let details = failed.failure_details.as_ref().expect("failure details");
+    assert_eq!(details.kind, "tool_error");
+    assert_eq!(details.exit_code, Some(3));
+    assert_eq!(details.stdout.as_deref(), Some("removing volumes"));
+    assert_eq!(details.stderr.as_deref(), Some("docker: permission denied"));
+    assert!(failed.completed_at.is_some() && failed.duration_seconds.is_some());
+    assert_eq!(
+        snap.hook_runs[0].args_resolved.as_ref().unwrap()["stage"],
+        "before_run"
+    );
+}

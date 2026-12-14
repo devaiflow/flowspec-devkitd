@@ -149,6 +149,15 @@ impl RunRecord {
     }
 
     /// The most recent attempt for each step id.
+    /// The most recent attempt number of `step_id`, if it has started.
+    pub fn latest_attempt(&self, step_id: &str) -> Option<u32> {
+        self.steps
+            .iter()
+            .filter(|s| s.run.step_id == step_id)
+            .map(|s| s.run.attempt)
+            .max()
+    }
+
     pub fn latest_steps(&self) -> Vec<&StepRecord> {
         let mut latest: std::collections::HashMap<&str, &StepRecord> =
             std::collections::HashMap::new();
@@ -219,6 +228,9 @@ pub struct HookRunRecord {
     pub hook: String,
     pub phase: HookPhase,
     pub step_id: Option<String>,
+    /// The step attempt a step-scoped hook ran for (`None` for run-level
+    /// hooks, and for rows recorded before this was kept).
+    pub attempt: Option<u32>,
     pub status: HookStatus,
     pub started_at: SystemTime,
     pub completed_at: Option<SystemTime>,
