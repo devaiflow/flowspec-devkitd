@@ -419,6 +419,17 @@ conversation `session: continue` happened to land on: the newest run of that cli
 
 ---
 
+## Phase 5.10 — an answer or retry sent again says where the step is
+
+- The platform shows a queued attempt that never started with a **Check** button, which sends the same
+  action again. `approve`/`reject` now carry an optional `attempt` (the one the human answered).
+  The poller applies it while that attempt is still the waiting one; if a later attempt exists, or that
+  attempt finished, it deletes the action with a reason (`Already answered: spec attempt 2 is running`).
+  A re-sent `retry_step` whose retry already happened is deleted the same way (`Already retried: …`)
+  instead of a silent ack. Without `attempt` nothing changes.
+
+---
+
 ## Phase 5.9 — retries continue with a message; a reject is never silently lost
 
 - **Lost reject (seen live):** the already-resolved `input` went through templating a second time,

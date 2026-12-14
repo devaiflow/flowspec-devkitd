@@ -988,3 +988,153 @@ async fn a_failed_upload_is_deleted_with_the_reason() {
     let _ = poller_task.await;
     shutdown.cancel();
 }
+
+/// Starts `human-loop.yaml` through the poller and waits for plan attempt 1
+/// to ask for approval.
+async fn human_loop_waiting(stub: &Stub, harness: &AppHarness) -> flowspec_app::ports::RunId {
+    stub.push_action(
+        "act_start",
+        "run_hl",
+        "trigger_run",
+        json!({
+            "run_id": "run_hl",
+            "flow_doc": flow_doc_json("human-loop.yaml"),
+            "inputs": { "message": "go" },
+        }),
+    );
+    wait_for_status(stub, "act_start", ActionStatus::Acked).await;
+    let run_id = harness
+        .store
+        .find_by_idempotency_key("platform:run_hl")
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_plan(harness, &run_id, 1, "waiting_approval").await;
+    run_id
+}
+
+async fn wait_for_plan(
+    harness: &AppHarness,
+    run_id: &flowspec_app::ports::RunId,
+    attempt: u32,
+    status: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let record = harness.store.load_run(run_id).await.unwrap();
+            if record.steps.iter().any(|s| {
+                s.run.step_id == "plan"
+                    && s.run.attempt == attempt
+                    && serde_json::to_value(s.run.status).unwrap() == status
+            }) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("plan attempt {attempt} never reached {status}"));
+}
+
+fn spawn_poller(client: Arc<PlatformClient>, harness: &AppHarness) -> CancellationToken {
+    let shutdown = CancellationToken::new();
+    tokio::spawn(poller::run(
+        client,
+        harness.store.clone(),
+        harness.scheduler.clone(),
+        poller::PollerConfig {
+            poll_interval: Duration::from_millis(20),
+        },
+        shutdown.clone(),
+    ));
+    shutdown
+}
+
+#[tokio::test]
+async fn an_answer_sent_again_applies_once_and_then_says_where_the_step_is() {
+    let stub = Stub::new();
+    let (url, _handle, shutdown) = start_stub(stub.clone()).await;
+    let scripts: HashMap<String, Script> = [("plan".into(), Script::Succeed(json!("ok")))].into();
+    let harness = AppHarness::new(scripts);
+    let poller = spawn_poller(platform_client(&url), &harness);
+    let run_id = human_loop_waiting(&stub, &harness).await;
+
+    // The platform's Check re-sends an answer the runtime never applied: it
+    // applies, as the step is still waiting at that attempt.
+    let reject = json!({ "step_id": "plan", "feedback": "again", "attempt": 1 });
+    stub.push_action("act_check", "run_hl", "reject", reject.clone());
+    wait_for_status(&stub, "act_check", ActionStatus::Acked).await;
+    wait_for_plan(&harness, &run_id, 2, "waiting_approval").await;
+
+    // Sent once more, it is stale: removed with where the step is, and no
+    // attempt 3.
+    stub.push_action("act_again", "run_hl", "reject", reject);
+    wait_for_status(&stub, "act_again", ActionStatus::Removed).await;
+    let reason = stub.delete_reason("act_again").unwrap();
+    assert_eq!(
+        reason,
+        "Already answered: plan attempt 2 is waiting approval"
+    );
+    let record = harness.store.load_run(&run_id).await.unwrap();
+    assert!(!record.steps.iter().any(|s| s.run.attempt == 3));
+
+    // Without `attempt` (an older platform) it still applies to the waiting one.
+    stub.push_action("act_old", "run_hl", "approve", json!({ "step_id": "plan" }));
+    wait_for_status(&stub, "act_old", ActionStatus::Acked).await;
+
+    poller.cancel();
+    shutdown.cancel();
+}
+
+#[tokio::test]
+async fn a_retry_sent_again_says_what_became_of_it() {
+    let stub = Stub::new();
+    let (url, _handle, shutdown) = start_stub(stub.clone()).await;
+    let scripts: HashMap<String, Script> = [(
+        "plan".into(),
+        Script::Sequence(vec![
+            Script::Fail(flowspec_app::ports::DevkitdError::ToolError {
+                stdout: String::new(),
+                stderr: "boom".into(),
+                exit_code: 1,
+            }),
+            Script::Succeed(json!("ok")),
+        ]),
+    )]
+    .into();
+    let harness = AppHarness::new(scripts);
+    let poller = spawn_poller(platform_client(&url), &harness);
+    stub.push_action(
+        "act_start",
+        "run_hl",
+        "trigger_run",
+        json!({
+            "run_id": "run_hl",
+            "flow_doc": flow_doc_json("human-loop.yaml"),
+            "inputs": { "message": "go" },
+        }),
+    );
+    wait_for_status(&stub, "act_start", ActionStatus::Acked).await;
+    let run_id = harness
+        .store
+        .find_by_idempotency_key("platform:run_hl")
+        .await
+        .unwrap()
+        .unwrap();
+    wait_for_plan(&harness, &run_id, 1, "failed").await;
+
+    let retry = json!({ "step_id": "plan", "attempt": 1 });
+    stub.push_action("act_retry", "run_hl", "retry_step", retry.clone());
+    wait_for_status(&stub, "act_retry", ActionStatus::Acked).await;
+    wait_for_plan(&harness, &run_id, 2, "waiting_approval").await;
+
+    stub.push_action("act_check", "run_hl", "retry_step", retry);
+    wait_for_status(&stub, "act_check", ActionStatus::Removed).await;
+    assert_eq!(
+        stub.delete_reason("act_check").unwrap(),
+        "Already retried: plan attempt 2 is waiting approval"
+    );
+
+    poller.cancel();
+    shutdown.cancel();
+}
