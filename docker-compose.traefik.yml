@@ -1,0 +1,13 @@
+# docker-compose.traefik.yml
+# Required by create-feature.sh, but flowspec is NOT routed: nothing calls it
+# (it polls out), and its MCP endpoint has no authentication, so it is not put
+# on a hostname. To reach the MCP endpoint (e.g. from OpenClaw), add labels in
+# LIST form, as platform/docker-compose.traefik.yml does, and join the
+# ${TRAEFIK_NETWORK}:
+#   - "traefik.http.routers.${COMPOSE_PROJECT_NAME}-app.rule=Host(`...`)"
+#   - "traefik.http.services.${COMPOSE_PROJECT_NAME}-app.loadbalancer.server.port=8080"
+# and set FLOWSPEC_ALLOWED_HOSTS to include that host.
+services:
+  flowspec:
+    labels:
+      - "traefik.enable=false"

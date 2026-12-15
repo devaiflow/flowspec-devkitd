@@ -127,3 +127,50 @@ network `homelab-agents`. Both must exist on the host running devkitd (`docker
 images` / `docker network ls`) before running `devkit-chain` — this is the
 most likely first-run failure, and it's worth checking before spending agent
 tokens on a run that can't start its containers.
+
+## Running the three repos in Docker (platform + flowspec-devkitd + devkitd)
+
+One feature name gives three linked environments, so a feature that spans the
+platform and flowspec-devkitd (and devkitd's example plugins) is testable
+end to end with no model and no side effects.
+
+**Who calls whom.** flowspec-devkitd is the *consumer*: it polls the platform
+and runs its steps through devkitd. The platform calls nobody, and devkitd
+neither. So only flowspec-devkitd declares `DEPS`
+(`platform:platform,devkitd:devkitd` in its `.env.traefik.example`); the others
+are providers and declare nothing. `deps-link` attaches each provider's service
+to flowspec's `<name>-deps` network under the alias, so flowspec always uses
+`http://platform:4321` and `http://devkitd:9000/mcp`.
+
+```bash
+# once: the baselines every feature falls back to
+for p in platform devkitd; do
+  create-feature.sh -g devaiflow -p $p -f main && containers-start.sh -g devaiflow -p $p -f main
+done
+
+# a feature across the repos: providers first, flowspec last
+for p in platform devkitd flowspec-devkitd; do create-feature.sh -g devaiflow -p $p -f feat-x; done
+containers-start.sh -g devaiflow -p platform         -f feat-x
+containers-start.sh -g devaiflow -p devkitd          -f feat-x
+containers-start.sh -g devaiflow -p flowspec-devkitd -f feat-x   # links platform + devkitd of feat-x
+```
+
+**Which version of a provider.** Per dependency: `DEP_<REPO>=<feature>` in the
+feature's `.env`; without it, the feature of the same name in that repo, else its
+`main`. Pin one when creating (`create-feature.sh ... --dep platform=feat-y`) or
+later (`containers-start.sh ... --dep platform=feat-y`). A provider that isn't
+running stops the start before anything comes up. After a provider is
+restarted, its running consumers are relinked automatically.
+
+**The dev credentials are fixed and shared** (`dvf_dev_runtime_token`,
+`dev-devkitd-token`), written into the three `.env.traefik.example` files. The
+platform registers the runtime with that token in its dev seed, so there is
+nothing to copy by hand. Dev only: never use them in staging.
+
+**Making it fail on purpose** (devkitd's `.env`, then restart it):
+`MOCK_AGENT_FAIL=build` fails that step, `STUB_FAIL=clean-feature` fails that
+hook, `MOCK_AGENT_DELAY=20` slows the agent. A real agent on a free model:
+see `examples/README.md` in the devkitd repo.
+
+flowspec's `files:` is left unset here: it would require `inbox-fetch`,
+`scope-list` and `scope-push` in devkitd, which the examples don't provide.
