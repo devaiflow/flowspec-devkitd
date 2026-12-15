@@ -1,0 +1,38 @@
+# flowspec-devkitd (flowspec-server) in Docker, as a CONSUMER: it polls the
+# platform and calls devkitd. Both are runtime dependencies (DEPS in
+# .env.traefik.example): deps-link attaches them to this project's deps network,
+# so they are http://platform:4321 and http://devkitd:9000 whichever version of
+# them (same-named feature, or main) was linked. Start them first.
+#
+# Every setting is a FLOWSPEC_* variable (see crates/flowspec-server/src/config.rs;
+# "__" nests: FLOWSPEC_PLATFORM__URL is platform.url).
+services:
+  flowspec:
+    build: .
+    init: true
+    environment:
+      FLOWSPEC_PLATFORM__URL: "${FLOWSPEC_PLATFORM__URL:?set in .env}"
+      FLOWSPEC_PLATFORM__TOKEN: "${FLOWSPEC_PLATFORM__TOKEN:?set in .env}"
+      FLOWSPEC_DEVKITD_URL: "${FLOWSPEC_DEVKITD_URL:?set in .env}"
+      FLOWSPEC_DEVKITD_AUTH_TOKEN: "${FLOWSPEC_DEVKITD_AUTH_TOKEN:-}"
+      FLOWSPEC_PLATFORM__POLL_INTERVAL_SECS: "${FLOWSPEC_PLATFORM__POLL_INTERVAL_SECS:-2}"
+      RUST_LOG: "${RUST_LOG:-info}"
+    volumes:
+      - data:/data
+    networks:
+      - default
+      - deps
+    healthcheck:
+      # There is no health route: the MCP port accepting connections is it.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+networks:
+  deps:
+    name: ${COMPOSE_PROJECT_NAME}-deps
+
+volumes:
+  data:

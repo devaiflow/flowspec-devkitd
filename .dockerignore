@@ -1,0 +1,7 @@
+target
+.git
+flowspec.db*
+flowspec-server
+docs
+flows-fixtures
+.env
